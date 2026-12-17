@@ -116,6 +116,7 @@ class SubAgent:
         self.sub_config = sub_config
         self.target = target
         self._mcp_manager = mcp_manager
+        self._parent_config = parent_config
 
         # Clone the parent config and override LLM settings
         self._config = self._build_config(parent_config, sub_config)
@@ -143,6 +144,14 @@ class SubAgent:
             from bughunter.agent.core import AgentCore
 
             self._agent = AgentCore(self._config, self._mcp_manager)
+            self._agent._is_subagent = True
+            self._agent.sub_agent_manager = None
+            parent_llm = getattr(self._parent_config, "llm", None)
+            if parent_llm is not None:
+                self._agent._parent_fallback_pool = list(getattr(parent_llm, "model_pool", []) or [])
+                self._agent._parent_fallback_providers = list(
+                    getattr(parent_llm, "fallback_providers", []) or []
+                )
         return self._agent
 
     async def execute(
@@ -349,7 +358,15 @@ class SubAgentManager:
     ) -> Optional[ModelPoolEntry]:
         """Resolve a model hint to a pool entry, or round-robin if no hint."""
         if model_hint:
-            hint_lower = model_hint.lower()
+            hint_lower = model_hint.lower().strip()
+            # 1. Exact role or task_tier match (e.g. "fast" selects fast-tier models first)
+            for entry in available:
+                if (
+                    entry.role.lower() == hint_lower
+                    or entry.get_task_tier().value == hint_lower
+                ):
+                    return entry
+            # 2. Substring match on entry name, model ID, or provider
             for entry in available:
                 if (
                     hint_lower in entry.name.lower()
@@ -573,3 +590,124 @@ class SubAgentManager:
                 parts.append(f"**Summary**: {output_preview}\n")
             parts.append("---\n")
         return "\n".join(parts)
+
+    # ── Parallel Phase Dispatchers (Strix/Decepticon-inspired) ────────
+
+    async def run_parallel_recon(
+        self,
+        target: str,
+        user_input: str = "",
+        stream_sink: Any = None,
+    ) -> list[SubAgentResult]:
+        """Run parallel recon sub-agents — port scanning, web recon, DNS enumeration.
+
+        Inspired by Strix's "Graph of Agents" where Recon, Exploit, and Post-Ex
+        agents run as a directed graph, and Decepticon's 16 specialist agents
+        that each get a fresh context window scoped to their task.
+
+        Each sub-agent gets:
+        - A fresh context (no accumulated history)
+        - Only the tools relevant to its role
+        - A specific, narrow task description
+        """
+        self.set_target(target)
+        tasks = [
+            {
+                "task": (
+                    f"You are a Port Scanner specialist. Your target is: {target}\n"
+                    f"Original user request: {user_input}\n\n"
+                    "Perform comprehensive port scanning:\n"
+                    "1. Run nmap_scan against the target to discover open ports and services\n"
+                    "2. Parse and structure the results: list each open port, service name, version\n"
+                    "3. Identify the tech stack (web server, CMS, frameworks)\n"
+                    "4. Note any unusual or high-risk services\n"
+                    "Report findings concisely with [+] markers."
+                ),
+                "model_hint": "fast",
+            },
+            {
+                "task": (
+                    f"You are a Web Recon specialist. Your target is: {target}\n"
+                    f"Original user request: {user_input}\n\n"
+                    "Perform web reconnaissance:\n"
+                    "1. Crawl URLs to discover endpoints, forms, and parameters\n"
+                    "2. Check HTTP headers for security misconfigurations\n"
+                    "3. Identify the web technology stack (Server, X-Powered-By, etc.)\n"
+                    "4. Look for robots.txt, sitemap.xml, and common hidden paths\n"
+                    "5. Check for directory listings and information disclosure\n"
+                    "Report findings concisely with [+] markers."
+                ),
+                "model_hint": "fast",
+            },
+            {
+                "task": (
+                    f"You are a DNS/Subdomain specialist. Your target is: {target}\n"
+                    f"Original user request: {user_input}\n\n"
+                    "Perform DNS and subdomain reconnaissance:\n"
+                    "1. Run subdomain enumeration if applicable\n"
+                    "2. Check DNS records (A, AAAA, CNAME, MX, TXT, NS)\n"
+                    "3. Look for zone transfer vulnerabilities\n"
+                    "4. Check for wildcard DNS responses\n"
+                    "5. Identify related domains and virtual hosts\n"
+                    "Report findings concisely with [+] markers."
+                ),
+                "model_hint": "fast",
+            },
+        ]
+        print(
+            f"\n[*] ═══ PARALLEL RECON ═══ Launching 3 specialist sub-agents for {target}",
+            file=sys.stdout,
+            flush=True,
+        )
+        return await self.spawn(tasks, stream_sink=stream_sink)
+
+    async def run_parallel_exploit(
+        self,
+        target: str,
+        findings_summary: str,
+        user_input: str = "",
+        stream_sink: Any = None,
+    ) -> list[SubAgentResult]:
+        """Run parallel exploitation sub-agents — vulnerability verification and exploit development.
+
+        Each sub-agent gets the recon findings as context and attempts different
+        exploit paths simultaneously. Inspired by Decepticon's specialist agents
+        that each get focused objectives.
+        """
+        self.set_target(target)
+        tasks = [
+            {
+                "task": (
+                    f"You are a Vulnerability Verification specialist. Your target is: {target}\n"
+                    f"Original user request: {user_input}\n\n"
+                    f"Recon findings:\n{findings_summary}\n\n"
+                    "Your job: Verify each potential vulnerability found during recon.\n"
+                    "1. For each finding, attempt to confirm it with a targeted test\n"
+                    "2. Check for SQL injection, XSS, command injection on discovered parameters\n"
+                    "3. Test authentication and authorization weaknesses\n"
+                    "4. Verify any CVEs against discovered service versions\n"
+                    "Report confirmed vulnerabilities with [+] and evidence."
+                ),
+                "model_hint": "",  # Uses standard tier
+            },
+            {
+                "task": (
+                    f"You are an Exploit Development specialist. Your target is: {target}\n"
+                    f"Original user request: {user_input}\n\n"
+                    f"Recon findings:\n{findings_summary}\n\n"
+                    "Your job: Develop and test exploits for discovered attack surfaces.\n"
+                    "1. Craft exploit payloads for the most promising vulnerabilities\n"
+                    "2. Attempt privilege escalation if initial access is gained\n"
+                    "3. Look for chained exploitation paths\n"
+                    "4. Generate PoC scripts for confirmed exploits\n"
+                    "Report successful exploits with [+] and evidence."
+                ),
+                "model_hint": "",  # Uses standard tier
+            },
+        ]
+        print(
+            f"\n[*] ═══ PARALLEL EXPLOIT ═══ Launching 2 specialist sub-agents for {target}",
+            file=sys.stdout,
+            flush=True,
+        )
+        return await self.spawn(tasks, stream_sink=stream_sink)

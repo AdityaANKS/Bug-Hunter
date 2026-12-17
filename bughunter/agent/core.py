@@ -22,7 +22,7 @@ from bughunter.agent.builtin_tools import (
     parse_nmap_xml,
     validate_scan_target,
 )
-from bughunter.agent.context import ContextManager, PentestPhase, SessionState, TaskConstraints
+from bughunter.agent.context import ContextManager, PentestPhase, SessionState
 from bughunter.agent.ctf_mode import detect_flag_claim
 from bughunter.agent.finding_parser import FindingParser
 from bughunter.agent.input_analysis import (
@@ -33,7 +33,7 @@ from bughunter.agent.input_analysis import (
     get_payload_examples,
 )
 from bughunter.agent.kb_context import build_kb_context
-from bughunter.agent.llm_client import StreamSink, call_llm
+from bughunter.agent.llm_client import StreamSink, call_llm_stream
 from bughunter.agent.loop_controller import auto_pentest as run_auto_pentest
 from bughunter.agent.loop_controller import persistent_pentest as run_persistent_pentest
 from bughunter.agent.prompt_context import build_round_context, generate_attack_summary
@@ -74,32 +74,26 @@ class AgentCore:
         self._report_kb_status()
 
     def _report_kb_status(self) -> None:
-        """Print the knowledge-base backend status once at startup.
-
-        If the KB is empty, automatically seeds it with built-in security
-        knowledge so the agent always starts with a functional knowledge base.
-        """
-        if KnowledgeRetriever is None:
-            return
+        """Report KB readiness fast without eagerly loading ChromaDB telemetry on startup."""
         try:
-            self._kb_retriever = KnowledgeRetriever()
-            status = self._kb_retriever.get_status()
-        except Exception:
-            return
+            import importlib.util
 
-        # Auto-seed when KB is empty — fixes "no data available" on first run
-        if status == RetrieverStatus.DISABLED:
-            try:
-                from bughunter.kb.store import KnowledgeStore
+            from bughunter.kb.store import KnowledgeStore
+
+            store = KnowledgeStore()
+            if store.count() == 0:
                 from bughunter.kb.updater import seed_knowledge_base
 
-                store = KnowledgeStore()
                 seed_knowledge_base(store)
-                # Re-initialize retriever with seeded data
-                self._kb_retriever = KnowledgeRetriever(store=store)
-                status = self._kb_retriever.get_status()
-            except Exception:
-                pass  # If seeding fails, continue with disabled status
+
+            if store.count() == 0:
+                status_label = "disabled"
+            elif importlib.util.find_spec("chromadb") is not None:
+                status_label = "chromadb"
+            else:
+                status_label = "keyword"
+        except Exception:
+            return
 
         try:
             from rich.console import Console
@@ -108,11 +102,9 @@ class AgentCore:
         except Exception:
             return
 
-        if RetrieverStatus is None:
-            return
-        if status == RetrieverStatus.CHROMADB_ACTIVE:
+        if status_label == "chromadb":
             console.print("[green]✓ Knowledge base enabled (ChromaDB)[/green]")
-        elif status == RetrieverStatus.KEYWORD_FALLBACK:
+        elif status_label == "keyword":
             console.print(
                 "[yellow]⚠ Knowledge base in keyword mode "
                 "(install chromadb for semantic search: pip install bughunter[kb])[/yellow]"
@@ -146,6 +138,11 @@ class AgentCore:
     def session_state(self) -> SessionState:
         """Access current session state."""
         return self.context.state
+
+    def push_steer(self, message: str) -> None:
+        """Queue a live operator steering directive for the next agent round."""
+        if hasattr(self.runtime, "push_steer"):
+            self.runtime.push_steer(message)
 
     def reset_context(self) -> None:
         """Reset agent context and runtime loop state."""
@@ -291,7 +288,7 @@ class AgentCore:
             mcp_tools = self.mcp_manager.get_tool_schemas()
 
         # Collect skill context — dynamically dispatch based on user input
-        skill_context = self._get_active_skill_context(user_input=user_input)
+        skill_context = self._get_active_skill_context(user_input=user_input, allow_default=auto_mode)
 
         phase = (
             self.context.state.phase.value
@@ -333,8 +330,13 @@ class AgentCore:
         self._last_system_prompt = prompt
         return prompt
 
-    def _get_active_skill_context(self, user_input: Optional[str] = None) -> Optional[str]:
-        return get_active_skill_context(user_input)
+    def _get_active_skill_context(
+        self,
+        user_input: Optional[str] = None,
+        *,
+        allow_default: bool = True,
+    ) -> Optional[str]:
+        return get_active_skill_context(user_input, allow_default=allow_default)
 
     def _build_kb_context(self, user_input: Optional[str] = None) -> str:
         return build_kb_context(self, user_input)
@@ -377,8 +379,41 @@ class AgentCore:
         """
         result = AgentResult()
 
-        # Chat mode is free-form — don't inherit constraints from previous sessions
-        self.context.state.task_constraints = TaskConstraints()
+        # Preserve existing constraints unless the chat input specifies new ones; always sync to MCP
+        parsed_constraints = extract_task_constraints(user_input)
+        if not parsed_constraints.is_empty():
+            existing = self.context.state.task_constraints
+            if existing.is_empty():
+                self.context.state.task_constraints = parsed_constraints
+            else:
+                for port in parsed_constraints.allowed_ports:
+                    if port not in existing.allowed_ports:
+                        existing.allowed_ports.append(port)
+                for port in parsed_constraints.blocked_ports:
+                    if port not in existing.blocked_ports:
+                        existing.blocked_ports.append(port)
+                for host in parsed_constraints.allowed_hosts:
+                    if host not in existing.allowed_hosts:
+                        existing.allowed_hosts.append(host)
+                for host in parsed_constraints.blocked_hosts:
+                    if host not in existing.blocked_hosts:
+                        existing.blocked_hosts.append(host)
+                for path in parsed_constraints.allowed_paths:
+                    if path not in existing.allowed_paths:
+                        existing.allowed_paths.append(path)
+                for path in parsed_constraints.blocked_paths:
+                    if path not in existing.blocked_paths:
+                        existing.blocked_paths.append(path)
+                for act in parsed_constraints.allowed_actions:
+                    if act not in existing.allowed_actions:
+                        existing.allowed_actions.append(act)
+                for act in parsed_constraints.blocked_actions:
+                    if act not in existing.blocked_actions:
+                        existing.blocked_actions.append(act)
+                if parsed_constraints.strict_mode:
+                    existing.strict_mode = True
+        if self.mcp_manager and hasattr(self.mcp_manager, "set_task_constraints"):
+            self.mcp_manager.set_task_constraints(self.context.state.task_constraints)
 
         # Detect target and phase from input
         detected_target = target or self._detect_target(user_input)
@@ -403,7 +438,7 @@ class AgentCore:
 
         # Call LLM
         try:
-            response_text = await call_llm(self, system_prompt, stream_sink=stream_sink)
+            response_text = await call_llm_stream(self, system_prompt, stream_sink=stream_sink)
             result.output = response_text
 
             # Add assistant response to context
@@ -590,7 +625,10 @@ class AgentCore:
 
     def _build_openai_tools(self) -> list[dict]:
         """Build OpenAI function calling schema from MCP tools + built-in tools."""
-        return build_openai_tools(self.mcp_manager)
+        return build_openai_tools(
+            self.mcp_manager,
+            include_subagents=not getattr(self, "_is_subagent", False),
+        )
 
     # ── Python code executor ─────────────────────────────────────────
 

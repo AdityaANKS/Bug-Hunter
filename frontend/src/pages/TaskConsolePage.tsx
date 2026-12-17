@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { createTask, stopTask } from "../api/web";
+import { createTask, steerTask, stopTask } from "../api/web";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useTasksQuery } from "../hooks/queries";
 import { useT, type TFunction } from "../i18n";
@@ -62,6 +62,8 @@ export function TaskConsolePage({
   const [error, setError] = useState<string | null>(null);
   const [confirmRunOpen, setConfirmRunOpen] = useState(false);
   const [confirmStopOpen, setConfirmStopOpen] = useState(false);
+  const [steerInput, setSteerInput] = useState("");
+  const [steering, setSteering] = useState(false);
 
   const latestEvents = useMemo(() => events.slice(-24).reverse(), [events]);
   const requiresRunConfirmation = command === "exploit" || command === "persistent";
@@ -167,6 +169,20 @@ export function TaskConsolePage({
       await tasksQuery.refetch();
     } catch (err) {
       setError(err instanceof Error ? err.message : t("error.stop_failed"));
+    }
+  }
+
+  async function handleSteer() {
+    if (!activeTask || !steerInput.trim()) return;
+    try {
+      setSteering(true);
+      setError(null);
+      await steerTask(activeTask.task_id, steerInput.trim());
+      setSteerInput("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to send steering directive");
+    } finally {
+      setSteering(false);
     }
   }
 
@@ -286,6 +302,33 @@ export function TaskConsolePage({
           {t("console.stop_task")}
         </button>
       </div>
+
+      {activeTask?.status === "running" && (
+        <div className="scan-input-row" style={{ marginTop: "12px" }}>
+          <label className="field">
+            <span>Live Operator Steer</span>
+            <input
+              value={steerInput}
+              onChange={(event) => setSteerInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void handleSteer();
+                }
+              }}
+              placeholder="Send a live directive to the running agent (e.g. Focus on /api/v2 auth bypass)..."
+            />
+          </label>
+          <button
+            className="secondary-btn"
+            disabled={steering || !steerInput.trim()}
+            onClick={() => void handleSteer()}
+            type="button"
+          >
+            {steering ? "Sending..." : "Steer Agent"}
+          </button>
+        </div>
+      )}
 
       {error && <div className="error-box">{error}</div>}
 

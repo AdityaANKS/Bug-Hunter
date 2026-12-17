@@ -1,4 +1,31 @@
 export type TaskCommand = "run" | "recon" | "scan" | "exploit" | "persistent";
+export type ReportFormat = "markdown" | "html" | "json" | "sarif";
+
+export interface CoverageHostEntry {
+  host: string;
+  ip: string;
+  ports: Array<{ port: number; protocol?: string; service?: string; version?: string }>;
+  tech: string[];
+  tools: string[];
+  hits: number;
+  last_tested?: string | null;
+  tested: boolean;
+}
+
+export interface CoverageSummary {
+  total_hosts: number;
+  tested_hosts: number;
+  coverage_pct: number;
+  total_hits: number;
+  by_host: CoverageHostEntry[];
+}
+
+export interface TokenUsageSummary {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
 
 export interface ModelPoolEntry {
   name: string;
@@ -54,6 +81,8 @@ export interface TargetView {
   manual_review_count: number;
   resume_strategy: string;
   resume_reason: string;
+  coverage?: CoverageSummary;
+  token_usage?: TokenUsageSummary;
   constraints: Record<string, unknown>;
   constraint_violations: string[];
   constraint_violation_events: Record<string, unknown>[];
@@ -159,6 +188,8 @@ export interface TaskSummary {
   executed_steps: number;
   resume_strategy: string;
   resume_reason: string;
+  coverage?: CoverageSummary;
+  token_usage?: TokenUsageSummary;
   constraints: Record<string, unknown>;
   constraint_violations: string[];
   constraint_violation_events: Record<string, unknown>[];
@@ -253,6 +284,7 @@ export interface SandboxSession {
   created_at: string;
   last_activity?: string | null;
   container_name: string;
+  error_message?: string | null;
 }
 
 export interface SandboxCommandResult {

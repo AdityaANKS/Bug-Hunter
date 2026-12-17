@@ -492,3 +492,137 @@ def test_blackboard_seq_restores_from_existing_facts():
     assert new_fact.id == "f003"
     new_intent = restored.add_intent("intent two")
     assert new_intent.id == "i002"
+
+
+async def test_solve_checks_scan_budget_and_stops_when_expired(monkeypatch):
+    class _Budget:
+        def __init__(self):
+            self.checks = 0
+
+        def check_phase_advance(self):
+            self.checks += 1
+            return False
+
+        def is_expired(self):
+            return self.checks >= 1
+
+    agent = _fake_agent()
+    agent.runtime = SimpleNamespace(scan_budget=_Budget())
+
+    async def fake_reason(agent, board, max_intents):
+        raise AssertionError("reason_step should not run after scan_budget expires")
+
+    monkeypatch.setattr(solver, "reason_step", fake_reason)
+    events = []
+    result = await solver.solve(
+        agent,
+        origin="http://t",
+        goal="g",
+        max_steps=5,
+        on_event=lambda k, p: events.append(k),
+    )
+    assert result.completed is False
+    assert agent.runtime.scan_budget.checks == 1
+    assert "budget_expired" in events
+
+
+async def test_solve_initializes_debate_result_before_proof_assembly(monkeypatch, tmp_path):
+    from bughunter.agent.proof_collector import ProofCollector, reset_proof_collector
+
+    reset_proof_collector()
+    pc = ProofCollector(base_dir=tmp_path)
+    pc.capture_tool_evidence("fetch", {"url": "https://example.com"}, "Status: 200 OK")
+    monkeypatch.setattr("bughunter.agent.proof_collector._proof_collector", pc)
+
+    async def fake_reason(agent, board, max_intents):
+        if not board.intents:
+            return {"intents": [{"from": [], "description": "check endpoint"}]}
+        return {}
+
+    async def fake_explore(agent, board, intent, *, max_tool_rounds, evidence_buffer, stream_sink=None):
+        return True, "Confirmed endpoint disclosure"
+
+    monkeypatch.setattr(solver, "reason_step", fake_reason)
+    monkeypatch.setattr(solver, "explore_step", fake_explore)
+
+    agent = _fake_agent()
+    agent.config = SimpleNamespace(debate_findings=False, session=SimpleNamespace(debate_findings=False))
+    result = await solver.solve(agent, origin="https://example.com?q=1", goal="audit", max_steps=5)
+    assert result.facts >= 2
+    assert list(tmp_path.rglob("evidence.json"))
+    reset_proof_collector()
+
+
+async def test_explore_step_after_tool_calls_truncation_no_false_duplicate(monkeypatch):
+    board = Blackboard(origin="http://t", goal="g")
+    for idx in range(201):
+        board.record_tool_call(tool="fetch", key_args=f"https://t/{idx}", status=200)
+    assert len(board.tool_calls) < 201
+    assert board.total_tool_calls == 201
+
+    intent = board.add_intent("probe new paths")
+    agent = _fake_agent()
+    agent._build_system_prompt = lambda *a, **kw: "sys"
+    agent.context.state.target = "http://t"
+
+    call_n = {"n": 0}
+
+    async def fake_call_llm_auto(agent_obj, sys_p, ctx, stream_sink=None):
+        call_n["n"] += 1
+        if call_n["n"] <= 2:
+            board.record_tool_call(tool="fetch", key_args=f"https://t/new_{call_n['n']}", status=404)
+            return f"Probing step {call_n['n']}"
+        return "Completed step"
+
+    async def fake_structured(agent_obj, prompt, *, max_tokens=900):
+        return '{"advanced": true, "fact": "probed new endpoints"}'
+
+    monkeypatch.setattr(solver, "call_llm_auto", fake_call_llm_auto)
+    monkeypatch.setattr(solver, "_structured_call", fake_structured)
+
+    advanced, fact = await solver.explore_step(
+        agent,
+        board,
+        intent,
+        max_tool_rounds=2,
+        evidence_buffer=[],
+    )
+    assert advanced is True
+    assert "duplicates" not in fact
+
+
+async def test_debate_handles_lowercase_confirmed_and_null_confidence(monkeypatch):
+    from bughunter.agent import debate, llm_client
+    from bughunter.config.schema import BugHunterConfig
+
+    responses = [
+        "Attacker argument",
+        "Skeptic rebuttal",
+        '{"verdict": "confirmed", "confidence": null, "reasoning": "null conf"}',
+    ]
+
+    async def fake_retries(agent, request_fn, stage_label, base_kwargs=None):
+        msg = SimpleNamespace(content=responses.pop(0))
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)]), 0
+
+    monkeypatch.setattr(llm_client, "_call_with_persistent_retries", fake_retries)
+    agent = SimpleNamespace(config=BugHunterConfig(), _get_client=lambda: SimpleNamespace())
+
+    res = await debate.run_debate(agent, "SQLi found", "error output", max_rounds=1)
+    assert res.confidence == 0.5
+    assert res.is_confirmed is False  # 0.5 < 0.7
+
+    responses2 = [
+        "Attacker argument",
+        "Skeptic rebuttal",
+        '{"verdict": "confirmed", "confidence": 0.85, "reasoning": "solid"}',
+    ]
+
+    async def fake_retries2(agent, request_fn, stage_label, base_kwargs=None):
+        msg = SimpleNamespace(content=responses2.pop(0))
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)]), 0
+
+    monkeypatch.setattr(llm_client, "_call_with_persistent_retries", fake_retries2)
+    res2 = await debate.run_debate(agent, "SQLi found", "error output", max_rounds=1)
+    assert res2.confidence == 0.85
+    assert res2.is_confirmed is True

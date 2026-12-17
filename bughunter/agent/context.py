@@ -35,8 +35,12 @@ class VulnerabilityFinding(BaseModel):
     description: str = Field(default="", description="Detailed description")
     evidence: str = Field(default="", description="Proof/evidence of the finding")
     cve: Optional[str] = Field(default=None, description="Associated CVE ID")
+    cwe: Optional[str] = Field(default=None, description="Associated CWE ID (e.g. CWE-89)")
+    cvss: Optional[float] = Field(default=None, description="CVSS 3.1 base score (0.0-10.0)")
+    location: str = Field(default="", description="Affected URL, endpoint, host, or file:line")
     remediation: str = Field(default="", description="Fix recommendation")
     poc_script: Optional[str] = Field(default=None, description="Generated PoC script path")
+    retest_status: Optional[str] = Field(default=None, description="Optional retest outcome (reproducible/fixed/inconclusive)")
     evidence_level: str = Field(default="L1", description="L1-L4 evidence strength")
     lifecycle_status: str = Field(
         default="candidate",
@@ -120,24 +124,37 @@ class VulnerabilityFinding(BaseModel):
         auto-detection) in addition to description, since auto-detected findings
         put URLs/paths in evidence, not description.
         """
-        location = ""
+        location = (self.location or "").strip()
         # Try description first, then evidence (Layer 2 auto-findings put URLs there)
-        for field in (self.description, self.evidence):
-            if not field:
-                continue
-            url_match = re.search(r'https?://[^\s<>"\')\]]+', field)
-            if url_match:
-                location = url_match.group(0)
-                break
-            path_match = re.search(r'/[^\s<>"\')\]]+', field)
-            if path_match:
-                location = path_match.group(0)
-                break
+        if not location:
+            for field in (self.description, self.evidence):
+                if not field:
+                    continue
+                url_match = re.search(r'https?://[^\s<>"\')\]]+', field)
+                if url_match:
+                    location = url_match.group(0)
+                    break
+                path_match = re.search(r'/[^\s<>"\')\]]+', field)
+                if path_match:
+                    location = path_match.group(0)
+                    break
 
         # Use vuln_type as dedup key; location only if non-empty (avoids "SQLinjection_")
         if location:
-            return f"{self.vuln_type}_{location}"[:50]
+            raw_id = f"{self.vuln_type}_{location}"
+            if len(raw_id) <= 50:
+                return raw_id
+            import hashlib
+
+            digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
+            return f"{raw_id[:37]}_{digest}"
         return self.vuln_type[:50]
+
+    def effective_cvss(self) -> float:
+        """Return explicit CVSS score or severity-derived baseline."""
+        from bughunter.agent.tool_parsers import resolve_cvss
+
+        return resolve_cvss(self.cvss, self.severity)
 
     def mark_verified(self, note: str = "", evidence_level: str = "L4") -> None:
         """markVulnerabilityis verified."""
@@ -294,6 +311,19 @@ class SessionState(BaseModel):
     reflexion_snapshot: dict[str, Any] = Field(default_factory=dict)
     findings: list[VulnerabilityFinding] = Field(default_factory=list)
     recon_data: dict[str, Any] = Field(default_factory=dict)
+    coverage: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-host attack surface & tool coverage matrix",
+    )
+    token_usage: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+        },
+        description="Cumulative LLM token and estimated spend counters",
+    )
     # ★ OriginalStep log (backwards compatible)
     executed_steps: list[str] = Field(default_factory=list)
     # ★ Structured step record (used to generate readable summaries)
@@ -421,6 +451,134 @@ class SessionState(BaseModel):
             self.recon_data["subdomains"] = []
         if subdomain and subdomain not in self.recon_data["subdomains"]:
             self.recon_data["subdomains"].append(subdomain)
+
+    def record_host_surface(
+        self,
+        host: str,
+        *,
+        ip: str = "",
+        ports: list[dict[str, Any]] | None = None,
+        tech: list[str] | None = None,
+        source: str = "",
+    ) -> None:
+        """Record or merge a discovered host/port/tech entry into recon_data and coverage."""
+        from bughunter.agent.scope_guard import target_host
+
+        key = target_host(host) or (host or "").strip().lower()
+        if not key:
+            return
+
+        hosts_map = self.recon_data.setdefault("hosts", {})
+        if not isinstance(hosts_map, dict):
+            hosts_map = {}
+            self.recon_data["hosts"] = hosts_map
+
+        existing = hosts_map.get(key)
+        if not isinstance(existing, dict):
+            existing = {"host": key, "ip": "", "ports": [], "tech": [], "sources": []}
+            hosts_map[key] = existing
+
+        if ip and not existing.get("ip"):
+            existing["ip"] = ip
+        if source and source not in existing.setdefault("sources", []):
+            existing["sources"].append(source)
+
+        existing_ports = existing.setdefault("ports", [])
+        seen_ports = {(p.get("port"), p.get("protocol", "tcp")) for p in existing_ports if isinstance(p, dict)}
+        for p in ports or []:
+            if not isinstance(p, dict):
+                continue
+            sig = (p.get("port"), p.get("protocol", "tcp"))
+            if sig not in seen_ports:
+                existing_ports.append(p)
+                seen_ports.add(sig)
+
+        # Keep flat recon_data['ports'] & ['services'] synchronized for report summaries
+        flat_ports = self.recon_data.setdefault("ports", [])
+        flat_services = self.recon_data.setdefault("services", [])
+        for p in ports or []:
+            if not isinstance(p, dict):
+                continue
+            pnum = p.get("port")
+            if pnum and pnum not in flat_ports:
+                flat_ports.append(pnum)
+            svc = " ".join(x for x in (p.get("service", ""), p.get("version", "")) if x).strip()
+            if svc and svc not in flat_services:
+                flat_services.append(svc)
+
+        existing_tech = existing.setdefault("tech", [])
+        flat_tech = self.recon_data.setdefault("technologies", [])
+        for t in tech or []:
+            ts = str(t).strip()
+            if ts and ts not in existing_tech:
+                existing_tech.append(ts)
+            if ts and ts not in flat_tech:
+                flat_tech.append(ts)
+
+        # Ensure host appears in coverage matrix (even before tools other than discovery run)
+        self.coverage.setdefault(key, {"host": key, "ip": existing.get("ip", ""), "tools": {}, "hits": 0, "last_tested": None})
+        if existing.get("ip") and not self.coverage[key].get("ip"):
+            self.coverage[key]["ip"] = existing["ip"]
+
+    def record_coverage(self, tool: str, target_or_url: str) -> None:
+        """Record a tool execution hit against a discovered or target host."""
+        from bughunter.agent.scope_guard import target_host
+
+        key = target_host(target_or_url) or target_host(self.target or "")
+        if not key or not tool:
+            return
+        entry = self.coverage.setdefault(
+            key, {"host": key, "ip": "", "tools": {}, "hits": 0, "last_tested": None}
+        )
+        tools = entry.setdefault("tools", {})
+        tools[tool] = int(tools.get(tool, 0)) + 1
+        entry["hits"] = int(entry.get("hits", 0)) + 1
+        entry["last_tested"] = datetime.now().isoformat()
+
+    def get_coverage_summary(self) -> dict[str, Any]:
+        """Compute host/tool coverage metrics across the mapped attack surface."""
+        hosts_map = self.recon_data.get("hosts", {}) if isinstance(self.recon_data.get("hosts"), dict) else {}
+        all_keys = sorted(set(hosts_map.keys()) | set(self.coverage.keys()))
+        if not all_keys and self.target:
+            from bughunter.agent.scope_guard import target_host
+
+            tkey = target_host(self.target)
+            if tkey:
+                all_keys = [tkey]
+
+        by_host: list[dict[str, Any]] = []
+        tested_hosts = 0
+        total_hits = 0
+        for key in all_keys:
+            hmeta = hosts_map.get(key, {}) if isinstance(hosts_map.get(key), dict) else {}
+            cmeta = self.coverage.get(key, {}) if isinstance(self.coverage.get(key), dict) else {}
+            tools_dict = cmeta.get("tools", {}) if isinstance(cmeta.get("tools"), dict) else {}
+            hits = int(cmeta.get("hits", 0) or 0)
+            tested = hits > 0
+            if tested:
+                tested_hosts += 1
+            total_hits += hits
+            by_host.append(
+                {
+                    "host": key,
+                    "ip": hmeta.get("ip") or cmeta.get("ip") or "",
+                    "ports": hmeta.get("ports", []),
+                    "tech": hmeta.get("tech", []),
+                    "tools": sorted(tools_dict.keys()),
+                    "hits": hits,
+                    "last_tested": cmeta.get("last_tested"),
+                    "tested": tested,
+                }
+            )
+        total_hosts = len(all_keys)
+        pct = round((tested_hosts / total_hosts * 100.0) if total_hosts > 0 else 0.0, 1)
+        return {
+            "total_hosts": total_hosts,
+            "tested_hosts": tested_hosts,
+            "coverage_pct": pct,
+            "total_hits": total_hits,
+            "by_host": by_host,
+        }
 
     def add_constraint_violation(self, message: str) -> None:
         """Record a constraint violation audit event."""
@@ -765,19 +923,23 @@ class SessionState(BaseModel):
         """Add a session note, filtering out code/symbol-heavy noise."""
         import re as _re
 
-        # Reject notes that are primarily code/symbols — these pollute evidence extraction
-        # and create fake URLs/paths in findings.
-        # Count Chinese characters vs code symbols
-        chinese = _re.findall(r"[\u4e00-\u9fff]", note)
-        code_symbols = _re.findall(
-            r"[{}()=+*/<>\-\\[\\]|;|import |def |return |print\(|requests\.|socket\.|re\.|sys\.]",
-            note,
-        )
-        if len(note) > 20 and len(code_symbols) > len(chinese) * 0.5:
-            # Too much code, skip it
-            return
+        stripped = note.strip()
         # Reject very short notes that are just code symbols or numbers
-        if len(note) < 5 or note in ("---", "**", ">>>", "..."):
+        if len(stripped) < 5 or stripped in ("---", "**", ">>>", "..."):
+            return
+
+        # Reject notes that are primarily code/syntax — these pollute evidence extraction
+        # and create fake URLs/paths in findings.
+        # Count natural-language tokens (alphanumeric words + CJK chars) vs code syntax tokens.
+        words = _re.findall(r"[A-Za-z0-9_]{2,}", stripped)
+        chinese = _re.findall(r"[\u4e00-\u9fff]", stripped)
+        prose_units = len(words) + len(chinese)
+        code_tokens = _re.findall(
+            r"(?:[{};]|import\s+|def\s+|return\s+|print\(|requests\.|socket\.|subprocess\.)",
+            stripped,
+        )
+        if len(stripped) > 20 and len(code_tokens) > max(prose_units * 0.5, 2):
+            # Too much code, skip it
             return
         self.notes.append(note)
 

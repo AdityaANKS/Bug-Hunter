@@ -252,6 +252,7 @@
   "tui.slash_sandbox": "Manage Kali Linux sandbox (start / stop / exec)",
   "tui.slash_findings": "List all findings from the current session",
   "tui.slash_pool": "Show AI model pool",
+  "tui.slash_budget": "Set or view scan time budget (minutes)",
   "tui.slash_quit": "Exit TUI",
 
   "tui.prompt_target": "Target URL / domain / IP:",

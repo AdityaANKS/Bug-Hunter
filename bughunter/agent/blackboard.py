@@ -60,6 +60,7 @@ class Blackboard(BaseModel):
     facts: list[BoardFact] = Field(default_factory=list)
     intents: list[BoardIntent] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    total_tool_calls: int = 0
     completed: bool = False
     complete_reason: str = ""
     fact_seq: int = Field(default=0, exclude=True)
@@ -72,6 +73,8 @@ class Blackboard(BaseModel):
         if self.intents and self.intent_seq == 0:
             nums = [int(i.id[1:]) for i in self.intents if i.id[1:].isdigit()]
             self.intent_seq = max(nums) if nums else len(self.intents)
+        if self.total_tool_calls < len(self.tool_calls):
+            self.total_tool_calls = len(self.tool_calls)
 
     # ── Fact ────────────────────────────────────────────────────────
     def add_fact(self, description: str, source: str = "") -> BoardFact:
@@ -141,6 +144,7 @@ class Blackboard(BaseModel):
         self, tool: str, key_args: str, intent_id: str = "",
         status: int = 0, note: str = "",
     ) -> None:
+        self.total_tool_calls += 1
         self.tool_calls.append(ToolCallRecord(
             tool=tool, key_args=key_args[:200], intent_id=intent_id,
             status=status, note=note[:120],

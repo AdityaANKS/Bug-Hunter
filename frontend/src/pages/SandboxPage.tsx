@@ -49,14 +49,24 @@ export function SandboxPage() {
     }
   }, [activeSession?.status]);
 
-  // Sync session status from polling
+  // Attach to existing running session on mount / data load, and sync status from polling
   useEffect(() => {
-    if (!sessionsQuery.data || !activeSession) return;
+    if (!sessionsQuery.data) return;
+    if (!activeSession) {
+      const running = sessionsQuery.data.find((s) => s.status === "running");
+      if (running) {
+        setActiveSession(running);
+      }
+      return;
+    }
     const updated = sessionsQuery.data.find((s) => s.session_id === activeSession.session_id);
-    if (updated && updated.status !== activeSession.status) {
+    if (
+      updated &&
+      (updated.status !== activeSession.status || updated.error_message !== activeSession.error_message)
+    ) {
       setActiveSession(updated);
     }
-  }, [sessionsQuery.data, activeSession?.session_id]);
+  }, [sessionsQuery.data, activeSession]);
 
   const pushEntry = useCallback(
     (type: TerminalEntry["type"], text: string, meta?: Partial<TerminalEntry>) => {
@@ -77,7 +87,8 @@ export function SandboxPage() {
         pushEntry("system", `✅ Sandbox ready — container ${session.container_id} on SSH port ${session.ssh_port}`);
         pushEntry("system", "Type commands below to execute them in the Kali Linux sandbox.");
       } else {
-        pushEntry("system", `❌ Sandbox failed to start — status: ${session.status}`);
+        const detail = session.error_message ? `: ${session.error_message}` : "";
+        pushEntry("system", `❌ Sandbox failed to start — status: ${session.status}${detail}`);
       }
     } catch (err) {
       pushEntry("system", `❌ Error: ${err instanceof Error ? err.message : String(err)}`);
@@ -197,6 +208,11 @@ export function SandboxPage() {
           )}
         </div>
       </section>
+
+      {/* Error banner */}
+      {activeSession?.status === "error" && activeSession.error_message && (
+        <div className="error-box">{activeSession.error_message}</div>
+      )}
 
       {/* Quick commands */}
       {isRunning && (

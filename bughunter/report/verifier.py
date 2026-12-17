@@ -77,6 +77,43 @@ class VerifiedFinding:
     verified_by: str = "verifier_module"
     verified_at: str = field(default_factory=lambda: datetime.now().isoformat())
 
+    def _build_verified_finding(self, output: str) -> None:
+        """Populate verified details from PoC output."""
+        original = self.original_finding
+        confirmed_lines = [
+            line.strip()
+            for line in output.split("\n")
+            if "[CONFIRMED]" in line or "[VERIFIED]" in line
+        ]
+        self.verified_description = (
+            f"PoC Verification passed. Original Description: {original.description}"
+            if original.description
+            else "PoC verification confirmed vulnerability exists"
+        )
+        self.verified_evidence = "\n".join(confirmed_lines) if confirmed_lines else output[:500]
+        self.verified_severity = original.severity
+
+    def _build_rejected_finding(
+        self,
+        result: VerificationResult,
+        output: str,
+    ) -> None:
+        """Populate rejection reason when PoC verification fails."""
+        original = self.original_finding
+        rejection_reasons = {
+            VerificationResult.FALSE_POSITIVE: "PoC did not detect vulnerability characteristics, marked as false positive",
+            VerificationResult.NO_RESPONSE_DIFF: "No response difference observed; parameter invalid or vulnerability not triggered",
+            VerificationResult.PARAM_INVALID: "Invalid parameter, unable to verify vulnerability hypothesis",
+            VerificationResult.NORMAL_RESPONSE: "Normal response returned, vulnerability does not exist",
+            VerificationResult.TIMEOUT: "PoC execution timed out",
+            VerificationResult.ERROR_403_404: "Request denied (403/404), target unavailable",
+        }
+        self.rejection_reason = rejection_reasons.get(
+            result,
+            f"Verification failed, reason: {result.value}",
+        )
+        print(f"[VERIFIER] Excluded finding: {original.title} | Reason: {self.rejection_reason}")
+
 
 # ── PoC generator ────────────────────────────────────────────────────────────────
 
@@ -553,23 +590,7 @@ class VulnerabilityVerifier:
         vf = self.verified_findings[-1] if self.verified_findings else None
         if not vf:
             return
-
-        original = vf.original_finding
-
-        # fromOutputMediumextractConfirmInfo
-        confirmed_lines = [
-            line.strip()
-            for line in output.split("\n")
-            if "[CONFIRMED]" in line or "[VERIFIED]" in line
-        ]
-
-        vf.verified_description = (
-            f"PoC Verification passed.OriginalDescription: {original.description}"
-            if original.description
-            else "PoC verifyConfirmVulnerabilityexist"
-        )
-        vf.verified_evidence = "\n".join(confirmed_lines) if confirmed_lines else output[:500]
-        vf.verified_severity = original.severity  # Keep the originalCriticaldegree, can be based onResultAdjustment
+        vf._build_verified_finding(output)
 
     def _build_rejected_finding(
         self,
@@ -580,26 +601,7 @@ class VulnerabilityVerifier:
         vf = self.rejected_findings[-1] if self.rejected_findings else None
         if not vf:
             return
-
-        original = vf.original_finding
-
-        # ExcludeCause mapping
-        rejection_reasons = {
-            VerificationResult.FALSE_POSITIVE: "PoC Not after executionDetectedVulnerabilitycharacteristics, judged asFalse Positive",
-            VerificationResult.NO_RESPONSE_DIFF: "No difference in response, parametersInvalidor not triggeredVulnerability",
-            VerificationResult.PARAM_INVALID: "parameterInvalid, unable to verifyVulnerabilityhypothesis",
-            VerificationResult.NORMAL_RESPONSE: "Returnnormal response,Vulnerabilitydoes not exist",
-            VerificationResult.TIMEOUT: "PoC implementTimeout",
-            VerificationResult.ERROR_403_404: "Request denied (403/404),TargetNot available",
-        }
-
-        vf.rejection_reason = rejection_reasons.get(
-            result,
-            f"verifyFailed, reasons: {result.value}",
-        )
-
-        # RecordExcludeReason, but not included in the report.
-        print(f"[VERIFIER] ExcludeVulnerability: {original.title} | Reason: {vf.rejection_reason}")
+        vf._build_rejected_finding(result, output)
 
     def get_verified_report_findings(self) -> list[VulnerabilityFinding]:
         """Obtain writable reportVulnerabilityList.

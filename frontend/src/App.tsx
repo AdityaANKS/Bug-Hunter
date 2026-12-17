@@ -18,7 +18,10 @@ import { useT, type TFunction } from "./i18n";
 import type { TaskCommand, TaskEvent, TaskOptions, TaskRecord, TaskSummary } from "./types/api";
 import { formatTaskTitle } from "./utils/taskLabels";
 
-type AppView = "home" | "risk" | "reports" | "boundary" | "history" | "settings" | "advanced" | "sandbox";
+import { SkillsPage } from "./pages/SkillsPage";
+import { ProofPage } from "./pages/ProofPage";
+
+type AppView = "home" | "risk" | "reports" | "boundary" | "history" | "settings" | "advanced" | "sandbox" | "skills" | "proof";
 type SettingsSection = "basic" | "ai" | "checks" | "boundary" | "data" | "python" | "diagnostics";
 
 interface ReportFocus {
@@ -69,6 +72,16 @@ function buildViewMeta(t: TFunction): Record<AppView, { eyebrow: string; title: 
       title: "Sandbox Terminal",
       copy: "Isolated Kali Linux environment for security tool execution",
     },
+    skills: {
+      eyebrow: "Knowledge",
+      title: "Skills Library",
+      copy: "Browse over 800+ cybersecurity skills and technique references",
+    },
+    proof: {
+      eyebrow: "Evidence",
+      title: "Proof Packages",
+      copy: "Inspect structured proof evidence, timelines, and tool execution logs",
+    },
   };
 }
 
@@ -81,6 +94,8 @@ const HASH_TO_VIEW: Record<string, AppView> = {
   settings: "settings",
   advanced: "advanced",
   sandbox: "sandbox",
+  skills: "skills",
+  proof: "proof",
 };
 
 function viewFromHash(): AppView {
@@ -114,6 +129,8 @@ export function App() {
       { key: "reports" as const, label: t("nav.reports"), description: "", icon: "/icons/sidebar/reports.svg" },
       { key: "boundary" as const, label: t("nav.scope"), description: "", icon: "/icons/sidebar/scope.svg" },
       { key: "history" as const, label: t("nav.history"), description: "", icon: "/icons/sidebar/history.svg" },
+      { key: "skills" as const, label: "Skills Library", description: "", icon: "/icons/sidebar/scan.svg" },
+      { key: "proof" as const, label: "Proofs & Evidence", description: "", icon: "/icons/sidebar/reports.svg" },
       { key: "settings" as const, label: t("nav.settings"), description: "", icon: "/icons/sidebar/settings.svg" },
       { key: "sandbox" as const, label: "Sandbox", description: "", icon: "/icons/sidebar/sandbox.svg" },
     ],
@@ -371,6 +388,10 @@ export function App() {
       {activeView === "settings" && <SettingsPage initialSection={settingsSection} onOpenAdvanced={() => navigateToView("advanced")} />}
 
       {activeView === "sandbox" && <SandboxPage />}
+
+      {activeView === "skills" && <SkillsPage />}
+
+      {activeView === "proof" && <ProofPage selectedTarget={selectedTarget} />}
 
       {activeView === "advanced" && (
         <TaskConsolePage

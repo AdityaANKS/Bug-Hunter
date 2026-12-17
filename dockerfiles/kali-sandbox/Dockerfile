@@ -67,6 +67,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     httpx-toolkit \
     nuclei \
     wapiti \
+    httpie \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # ── Layer 4: Brute Force & Password Attacks ─────────────────────────────────
@@ -111,6 +112,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffuf \
     feroxbuster \
     dirb \
+    dirsearch \
     wfuzz \
     mitmproxy \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -175,10 +177,15 @@ RUN go install github.com/projectdiscovery/katana/cmd/katana@latest ; \
     go install github.com/edoardottt/cariddi/cmd/cariddi@latest ; \
     go install github.com/sensepost/gowitness@latest ; \
     go install github.com/dwisiswant0/cf-check@latest ; \
+    go install github.com/Emoe/kxss@latest ; \
+    go install github.com/ferreiraklet/airixss@latest ; \
     rm -rf /opt/go/pkg /root/.cache/go-build
 
-# Symlink Go binaries into /usr/local/bin for all users
-RUN ln -sf /opt/go/bin/* /usr/local/bin/ 2>/dev/null || true
+# Symlink Go binaries into /usr/local/bin and remove Go compiler/docs to keep image lean
+RUN ln -sf /opt/go/bin/* /usr/local/bin/ 2>/dev/null || true \
+    && apt-get purge -y 'golang*' 2>/dev/null || true \
+    && apt-get autoremove --purge -y \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # ── Layer 13: Pip & Git Bug Bounty Tools ────────────────────────────────────
 # Python/git-based tools from the bug bounty ecosystem
@@ -206,7 +213,8 @@ RUN mkdir -p /run/sshd \
 
 # ── Non-root user (least privilege) ────────────────────────────────────────
 RUN useradd -ms /bin/bash agentuser \
-    && echo "agentuser:bughunter_sandbox_2024" | chpasswd
+    && echo "agentuser:bughunter_sandbox_2024" | chpasswd \
+    && su - agentuser -c "nuclei -ut" || true
 
 EXPOSE 22
 

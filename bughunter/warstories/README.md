@@ -30,3 +30,4 @@ Each battle report should include:
 | Date | Title | Type | Rounds | Link |
 |------|------|------|------|------|
 | 2026-04-19 | NSSCTF PHP Regex bypass | Web / PHP / Regex bypass | 14 | [→](./2026-04-19_php-deserialization_regex-bypass.md) |
+| 2026-04-19 | NSSCTF PHP Weak comparison + Double Write + MD5 Bypass | Web / PHP / Weak comparison / MD5 collision | 61 | [→](./2026-04-19_php-weak-comparison_double-write-md5-bypass.md) |

@@ -1777,3 +1777,224 @@ class TestAgentCoreLoop:
         assert cycle_results[0].cycle_num == 1
         assert cycle_results[-1].cycle_num == 3
         assert all(cr.total_steps >= 0 for cr in cycle_results)
+
+
+class TestM2Regressions:
+    """Regression tests for M2 agent core, reasoning, parser, constraints, and proof collector fixes."""
+
+    def test_proof_collector_sanitizes_target_uses_config_dir_and_isolates_buffers(
+        self, monkeypatch, tmp_path
+    ):
+        from bughunter.agent import proof_collector as pc_mod
+
+        monkeypatch.setattr(pc_mod, "CONFIG_DIR", tmp_path)
+        pc_mod.reset_proof_collector()
+        sanitized = pc_mod.sanitize_target_dir_name("https://example.com/search?q=1&b=2")
+        assert "?" not in sanitized
+        assert "&" not in sanitized
+        assert "=" not in sanitized
+
+        collector = pc_mod.get_proof_collector()
+        assert collector._base_dir == tmp_path / "proofs"
+        collector.set_target("https://target-a.example.com?x=1")
+        collector.capture_tool_evidence("fetch", {"url": "https://target-a.example.com"}, "Status: 200")
+        assert collector.evidence_count == 1
+        proof_dir = collector.assemble_proof("f1", "Found issue")
+        assert (tmp_path / "proofs").resolve() in pc_mod.Path(proof_dir).resolve().parents
+
+        # Switching targets clears stale buffer
+        collector.set_target("https://target-b.example.com")
+        assert collector.evidence_count == 0
+        pc_mod.reset_proof_collector()
+
+    def test_dynamic_system_prompt_cache_key_and_recon_no_personnel(self):
+        from bughunter.agent.system_prompt import (
+            _recon_no_personnel,
+            build_dynamic_system_prompt,
+        )
+
+        p1 = build_dynamic_system_prompt(
+            target="example.com",
+            phase="Reconnaissance",
+            skill_context="SKILL_A",
+            mcp_tools=[{"name": "fetch", "description": "d", "inputSchema": {}}],
+            enable_personnel_dim=False,
+            auto_mode=False,
+            user_input=None,
+            kb_context="",
+        )
+        p2 = build_dynamic_system_prompt(
+            target="example.com",
+            phase="Reconnaissance",
+            skill_context="SKILL_B",
+            mcp_tools=[{"name": "fetch", "description": "d", "inputSchema": {}}],
+            enable_personnel_dim=False,
+            auto_mode=False,
+            user_input=None,
+            kb_context="",
+        )
+        p3 = build_dynamic_system_prompt(
+            target="example.com",
+            phase="Reconnaissance",
+            skill_context="SKILL_B",
+            mcp_tools=[
+                {"name": "fetch", "description": "d", "inputSchema": {}},
+                {"name": "nmap", "description": "n", "inputSchema": {}},
+            ],
+            enable_personnel_dim=False,
+            auto_mode=False,
+            user_input=None,
+            kb_context="",
+        )
+        assert "SKILL_A" in p1
+        assert "SKILL_B" in p2
+        assert "SKILL_A" not in p2
+        assert "nmap" in p3
+
+        no_pers = _recon_no_personnel()
+        assert "Dimension 4: Personnel Information ⚡ Conditional (not activated" in no_pers
+        assert "- [x] Social Media Accounts (not activated, skipped)" in no_pers
+
+    @pytest.mark.asyncio
+    async def test_chat_preserves_and_syncs_task_constraints(self, monkeypatch):
+        from bughunter.agent import core as core_mod
+        from bughunter.agent.context import TaskConstraints
+        from bughunter.config.schema import BugHunterConfig
+
+        synced = []
+
+        class _FakeMCP:
+            @staticmethod
+            def get_tool_schemas():
+                return []
+
+            @staticmethod
+            def set_task_constraints(constraints):
+                synced.append(constraints)
+
+        async def _fake_stream(agent, sys_prompt, stream_sink=None):
+            return "ok"
+
+        monkeypatch.setattr(core_mod, "call_llm_stream", _fake_stream)
+        agent = core_mod.AgentCore(BugHunterConfig(), mcp_manager=_FakeMCP())
+        agent.context.state.task_constraints = TaskConstraints(
+            allowed_ports=[443], allowed_hosts=["example.com"], strict_mode=True
+        )
+
+        await agent.chat("What headers are security-relevant?")
+        assert agent.context.state.task_constraints.allowed_ports == [443]
+        assert synced and synced[-1].allowed_ports == [443]
+
+    @pytest.mark.asyncio
+    async def test_loop_controller_updates_is_recon_phase_on_advance(self, monkeypatch):
+        from bughunter.agent import loop_controller
+        from bughunter.agent.core import AgentCore
+        from bughunter.config.schema import BugHunterConfig
+
+        agent = AgentCore(BugHunterConfig())
+
+        async def _fake_call_llm_auto(agent_obj, sys_p, ctx, **kw):
+            return "Entering the vulnerability discovery phase\n[DONE]"
+
+        monkeypatch.setattr(loop_controller, "call_llm_auto", _fake_call_llm_auto)
+        results = await agent.auto_pentest("Scan https://example.com ports", max_rounds=2)
+        assert results
+        assert agent.runtime.is_recon_phase is False
+
+    def test_finding_parser_elevates_confirmed_marker_in_same_parse(self):
+        from bughunter.agent.core import AgentCore
+        from bughunter.config.schema import BugHunterConfig
+
+        agent = AgentCore(BugHunterConfig())
+        agent._finding_parser.parse(
+            "Verification Successful: SQL injection confirmed at https://example.com/login?id=1"
+        )
+        verified = [f for f in agent.session_state.findings if f.verification_status == "verified"]
+        assert verified
+
+    def test_add_note_preserves_english_prose_with_punctuation(self):
+        from bughunter.agent.context import SessionState
+
+        state = SessionState()
+        english_note = "Found admin login at https://example.com/admin (status=200) - interesting"
+        state.add_note(english_note)
+        assert english_note in state.notes
+
+        code_note = "import requests; r = requests.get('http://x'); print(r.text); def f(): return r"
+        state.add_note(code_note)
+        assert code_note not in state.notes
+
+    def test_ctf_mode_ignores_thinking_and_unverified_words(self):
+        from bughunter.agent.core import AgentCore
+        from bughunter.agent.ctf_mode import update_ctf_state
+        from bughunter.config.schema import BugHunterConfig
+
+        agent = AgentCore(BugHunterConfig())
+        agent.runtime.is_ctf_mode = True
+        agent.runtime.claimed_flag = "flag{demo}"
+        agent.runtime.flag_verified = False
+
+        update_ctf_state(
+            agent,
+            "<thinking>verified and confirmed</thinking>This flag is still unverified and unconfirmed.",
+            True,
+        )
+        assert agent.runtime.flag_verified is False
+
+        update_ctf_state(agent, "The flag is now verified on the target.", True)
+        assert agent.runtime.flag_verified is True
+
+    def test_recon_tracker_rejects_generic_prose_all_three_dims(self):
+        from bughunter.agent.core import AgentCore
+        from bughunter.config.schema import BugHunterConfig
+
+        agent = AgentCore(BugHunterConfig())
+        agent.context.state.notes = ["check the web page url and dns port"]
+        agent._update_recon_dimension_completion("checking")
+        assert agent.context.state.recon_dimensions_completed["server"] is False
+        assert agent.context.state.recon_dimensions_completed["website"] is False
+        assert agent.context.state.recon_dimensions_completed["domain"] is False
+
+    def test_input_analysis_clause_boundaries_and_only_host(self):
+        from bughunter.agent.input_analysis import extract_task_constraints
+
+        c = extract_task_constraints(
+            "Only allowed actions: recon. Blocked actions: exploit. "
+            "Only host api.example.com. Only test this path https://api.example.com/v1/users."
+        )
+        assert c.allowed_actions == ["recon"]
+        assert c.blocked_actions == ["exploit"]
+        assert "api.example.com" in c.allowed_hosts
+        assert c.allowed_paths == ["/v1/users"]
+
+    def test_prompt_optimization_on_demand_waf_and_lazy_kb_init(self):
+        from bughunter.agent.core import AgentCore
+        from bughunter.agent.prompts import CODE_AUDIT_PHP_INSTRUCTION, WAF_BYPASS_KNOWLEDGE
+        from bughunter.agent.system_prompt import build_dynamic_system_prompt
+        from bughunter.config.schema import BugHunterConfig
+
+        agent = AgentCore(BugHunterConfig())
+        # AgentCore.__init__ must not eagerly load ChromaDB KnowledgeRetriever
+        assert agent._kb_retriever is None
+
+        # Plain chat prompt avoids skill-default bloat and keeps all 28 tool schemas intact
+        chat_prompt = agent._build_system_prompt(target=None, auto_mode=False, user_input="hello")
+        assert len(chat_prompt) < 4000
+        assert "QNKCDZO" in chat_prompt
+        assert WAF_BYPASS_KNOWLEDGE not in chat_prompt
+        assert CODE_AUDIT_PHP_INSTRUCTION not in chat_prompt
+        assert len(agent._build_openai_tools()) == 28
+
+        # On-demand injection loads full WAF and PHP audit blocks only when relevant
+        php_prompt = build_dynamic_system_prompt(
+            target="example.com",
+            phase="Exploitation",
+            skill_context=None,
+            mcp_tools=[],
+            enable_personnel_dim=False,
+            auto_mode=True,
+            user_input="bypass waf on highlight_file php ctf",
+            kb_context="",
+        )
+        assert WAF_BYPASS_KNOWLEDGE in php_prompt
+        assert CODE_AUDIT_PHP_INSTRUCTION in php_prompt

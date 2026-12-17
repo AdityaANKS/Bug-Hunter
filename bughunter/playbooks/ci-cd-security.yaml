@@ -1,0 +1,14 @@
+name: ci-cd-security
+version: '1.0.0'
+description: DevSecOps pipeline audit scanning secrets, IaC templates, and dependencies.
+target_type: repo
+phases:
+  - name: secrets_and_iac_scan
+    description: Scan commit history for credentials and evaluate Terraform / K8s templates.
+    agents: [recon, classifier]
+    tools: [trufflehog, gitleaks, semgrep, checkov]
+    timeout_seconds: 300
+  - name: pipeline_report
+    description: Report critical hardcoded secrets and blocking IaC security violations.
+    agents: [report]
+    timeout_seconds: 180

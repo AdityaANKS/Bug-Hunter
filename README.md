@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/python-3.12+-blue?logo=python&logoColor=white" alt="Python"/>
-  <img src="https://img.shields.io/badge/LLM-NVIDIA%20GLM%205.2-76b900?logo=nvidia&logoColor=white" alt="NVIDIA"/>
+  <img src="https://img.shields.io/badge/python-3.10+-blue?logo=python&logoColor=white" alt="Python"/>
+  <img src="https://img.shields.io/badge/LLM-NVIDIA%20Kimi%20K3.1%20Pro-76b900?logo=nvidia&logoColor=white" alt="NVIDIA"/>
   <img src="https://img.shields.io/badge/Kali-Sandbox-557C94?logo=kalilinux&logoColor=white" alt="Kali"/>
   <img src="https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white" alt="Docker"/>
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License"/>
@@ -38,12 +38,13 @@ No copy-pasting commands. No switching between terminals. Just tell it what to d
 Get running in under 2 minutes:
 
 ```bash
-# 1. Install BugHunter
-pip install -e .
+# 1. Install BugHunter (include [web] for the Web UI & Kali sandbox)
+pip install -e ".[web]"
 
 # 2. Set your API key (NVIDIA is the default provider)
-#    Create a .env file or export the variable:
+#    Create a .env file or export the variables:
 export BUGHUNTER_LLM_API_KEY=your-nvidia-api-key
+export NVIDIA_API_KEY=your-nvidia-api-key   # Used for the tiered NVIDIA model pool
 
 # 3. Pick your interface:
 bughunter repl          # Classic terminal — type commands, get results
@@ -115,11 +116,11 @@ BugHunter ships with a **dedicated Kali Linux Docker container** packed with 80+
 | Category | Tools |
 |----------|-------|
 | **Scanning** | nmap, masscan, nikto, nuclei, wpscan, whatweb, wafw00f |
-| **Enumeration** | ffuf, gobuster, amass, subfinder, dirb, dirsearch, enum4linux |
-| **Exploitation** | sqlmap, metasploit, hydra, john, hashcat, searchsploit |
-| **Network** | netcat, tcpdump, wireshark-cli, openvpn, proxychains, socat |
-| **Web** | curl, wget, httpie, zaproxy |
-| **Recon** | whois, dig, nslookup, theHarvester, recon-ng, dnsrecon |
+| **Enumeration** | ffuf, gobuster, feroxbuster, dirb, dirsearch, wfuzz, amass, subfinder, enum4linux |
+| **Exploitation** | sqlmap, metasploit-framework, hydra, john, hashcat, searchsploit, commix, dalfox, kxss, airixss |
+| **Network & TLS** | netcat-openbsd, tcpdump, tshark, openvpn, proxychains4, socat, sslscan, testssl.sh |
+| **Web & Crawling** | curl, wget, httpie, mitmproxy, httpx-toolkit, arjun, katana, gau, gospider |
+| **Recon** | whois, dnsutils, theharvester, recon-ng, dnsrecon, assetfinder, spiderfoot |
 
 ### How It Works
 
@@ -154,7 +155,7 @@ sandbox msfconsole -q -x "search eternalblue; exit"
 ### Prerequisites
 
 - **Docker Desktop** must be running
-- Build the sandbox image once: `docker build -t bughunter-kali-sandbox:latest docker/kali-sandbox/`
+- Build the sandbox image once: `docker build -t bughunter-kali-sandbox:latest dockerfiles/kali-sandbox/`
 
 ---
 
@@ -205,7 +206,7 @@ BugHunter supports **15+ LLM providers** with automatic failover:
 
 ```bash
 # Switch providers
-bughunter config provider nvidia       # NVIDIA (default — uses GLM 5.2)
+bughunter config provider nvidia       # NVIDIA (default — uses Kimi K3.1 Pro)
 bughunter config provider openrouter   # OpenRouter (200+ models)
 bughunter config provider openai       # OpenAI
 bughunter config provider deepseek     # DeepSeek
@@ -221,8 +222,9 @@ Create a `.env` file in the project root:
 ```env
 # Primary provider (NVIDIA)
 BUGHUNTER_LLM_API_KEY=nvapi-xxxxxxxxxxxx
+NVIDIA_API_KEY=nvapi-xxxxxxxxxxxx        # Required for multi-tier NVIDIA model pool failover
 BUGHUNTER_LLM_BASE_URL=https://integrate.api.nvidia.com/v1
-BUGHUNTER_LLM_MODEL=z-ai/glm-5.2
+BUGHUNTER_LLM_MODEL=moonshotai/kimi-k3.1-pro
 
 # Fallback provider (OpenRouter — optional but recommended)
 OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxx
@@ -233,16 +235,13 @@ OPENROUTER_API_KEY1=sk-or-yyyyyyyyyyyy   # 2-key rotation for rate limits
 
 BugHunter uses a **tiered model pool** for intelligent failover:
 
-| Tier | Model | Role |
-|------|-------|------|
-| T1 | GLM 5.2 (NVIDIA) | Primary — handles all requests |
-| T2 | DeepSeek V4 Pro | Secondary — first fallback |
-| T3 | Kimi K2.6 | Secondary |
-| T4 | MiniMax M3 | Secondary |
-| T5 | Mistral Medium 3.5 | Fast tasks |
-| T10+ | Nemotron / GPT-OSS / Laguna | Last-resort fallback |
+| Tier | Model | Provider | Role |
+|------|-------|----------|------|
+| T1 | Kimi K3.1 Pro (`moonshotai/kimi-k3.1-pro`) | NVIDIA | Primary — main reasoning & tool use (`reasoning_effort: low`) |
+| T2 | Nemotron 3.5 Bolt E4B (`nvidia/nemotron-3.5-bolt-e4b`) | NVIDIA | Fast — structured steps, parallel tool calls & quick failover |
+| T10–T11 | Nemotron Ultra 550B / Gemma 4 31B (`:free`) | OpenRouter | Last-resort fallback |
 
-After **3 consecutive failures**, the system automatically switches to the next tier.
+On `429` rate limits, the client immediately fails over to the next healthy tier with per-model cooldowns (and after **3 consecutive failures** on transient connection errors).
 
 ### Sandbox Settings
 
@@ -260,26 +259,33 @@ safety:
 ## 🏗️ Project Structure
 
 ```
-bughunter/
-├── agent/           # AI agent core — reasoning, tools, prompts
-│   ├── core.py         # AgentCore — the brain
-│   ├── prompts.py      # System prompt builder
-│   ├── builtin_tools.py # 20+ built-in security tools
-│   └── context.py      # Session state management
-├── cli/             # Command-line interfaces
-│   ├── main.py         # REPL + CLI sub-commands
-│   ├── tui.py          # TUI (prompt_toolkit backend)
-│   └── tui_textual.py  # TUI (Textual backend)
-├── web/             # Web UI
-│   ├── app.py          # FastAPI backend
-│   ├── frontend/       # React frontend
-│   └── services/       # Sandbox, task orchestration
-├── config/          # Configuration schema + settings
-├── i18n/            # Translations (English + Chinese)
-├── skills/          # 21 penetration testing skills
-├── report/          # Report generator (Markdown/HTML)
-├── mcp/             # MCP tool chain integration
-└── orchestrator.py  # Task orchestration engine
+├── bughunter/
+│   ├── agent/           # AI agent core — reasoning, tools, prompts
+│   │   ├── core.py          # AgentCore — the brain
+│   │   ├── prompts.py       # System prompt builder
+│   │   ├── builtin_tools.py # Built-in security & sandbox tools
+│   │   └── context.py       # Session state management
+│   ├── cli/             # Command-line interfaces (REPL + Textual/PT TUI)
+│   ├── web/             # FastAPI Web UI backend & services
+│   │   ├── app.py           # FastAPI backend
+│   │   └── services/        # Sandbox, task orchestration, proofs, skills
+│   ├── config/          # Configuration schema + settings
+│   ├── i18n/            # Translations (English + Chinese)
+│   ├── kb/              # Knowledge base store & retriever
+│   ├── mcp/             # MCP tool chain integration
+│   ├── playbooks/       # Automated attack playbooks
+│   ├── plugins/         # Plugin runtime & integration
+│   ├── report/          # Report generator (Markdown/HTML) & verifier
+│   ├── skills/          # Penetration testing skills
+│   ├── swarm/           # Stigmergic multi-agent swarm engine
+│   ├── target_state/    # Target snapshot & state persistence
+│   ├── tools/           # External tool adapters (e.g. Lighthouse)
+│   ├── warstories/      # Real pentest / CTF battle reports
+│   └── orchestrator.py  # Task orchestration engine
+├── frontend/            # React + TypeScript Web UI (built to frontend/dist)
+├── dockerfiles/         # Kali Linux sandbox Dockerfile
+├── scripts/             # Release preflight & dist verification scripts
+└── tests/               # Regression & integration test suite
 ```
 
 ---

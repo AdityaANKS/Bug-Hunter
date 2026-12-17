@@ -76,3 +76,14 @@ def test_board_roundtrips_through_pydantic():
     assert restored.goal == "g"
     assert restored.fact_ids() == ["f001"]
     assert restored.open_intents()[0].description == "b"
+
+
+def test_total_tool_calls_counter_survives_truncation():
+    board = Blackboard(goal="g")
+    for idx in range(205):
+        board.record_tool_call(tool="fetch", key_args=f"url_{idx}", status=200)
+    assert len(board.tool_calls) <= 200
+    assert board.total_tool_calls == 205
+
+    restored = Blackboard.model_validate(board.model_dump())
+    assert restored.total_tool_calls == 205

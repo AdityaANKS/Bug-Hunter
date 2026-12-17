@@ -323,6 +323,23 @@ class TestSkillDispatcher:
         skill1 = d.dispatch("SQLInjection")
         skill2 = d.dispatch("sqlInjection")
         assert skill1["name"] == skill2["name"]
+        assert d.dispatch("android apk")["name"] == "android-pentest"
+
+    def test_root_skills_google_lighthouse_discoverable(self):
+        from bughunter.skills.dispatcher import SkillDispatcher
+        from bughunter.skills.loader import (
+            list_root_skills,
+            load_skill_by_name,
+            load_specialized_skill,
+        )
+
+        assert "google-lighthouse" in list_root_skills()
+        skill = load_skill_by_name("google-lighthouse")
+        assert skill is not None
+        assert skill["name"] == "google-lighthouse"
+        assert load_specialized_skill("google-lighthouse") is not None
+        listed_names = [item["name"] for item in SkillDispatcher().list_all_skills()]
+        assert "google-lighthouse" in listed_names
 
     def test_dispatch_crypto_toolkit(self):
         """Crypto-related inputs should dispatch to crypto-toolkit."""
@@ -442,3 +459,11 @@ class TestCryptoTools:
         assert "base64_decode" in ops
         assert "auto_decode" in ops
         assert "md5_hash" in ops
+
+    def test_dispatcher_word_boundary_prevents_rrce_false_rce_match(self):
+        from bughunter.skills.dispatcher import SkillDispatcher
+
+        d = SkillDispatcher()
+        s = d.dispatch("rrce.org find bugs in it using the project.")
+        assert s is not None
+        assert s["name"] == "web-pentest"

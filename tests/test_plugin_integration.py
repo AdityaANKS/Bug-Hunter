@@ -117,3 +117,40 @@ async def test_disabled_runtime_does_not_execute_plugin():
     assert result.skipped is True
     assert result.error_type == "disabled"
     assert calls == 0
+
+
+def test_plugin_finding_target_scoped_dedup():
+    from bughunter.agent.context import SessionState
+    from bughunter.plugins.integration import (
+        merge_plugin_results_into_session,
+        plugin_finding_to_vuln_finding,
+    )
+    from bughunter.plugins.result import PluginFinding, PluginResult, RiskLevel
+
+    pf_a = PluginFinding(
+        title="Weak CSP",
+        risk=RiskLevel.LOW,
+        target="https://alpha.example.com/app",
+        vuln_type="security_headers",
+    )
+    pf_b = PluginFinding(
+        title="Weak CSP",
+        risk=RiskLevel.LOW,
+        target="https://beta.example.com/portal",
+        vuln_type="security_headers",
+    )
+
+    va = plugin_finding_to_vuln_finding(pf_a, plugin_id="builtin.web.headers")
+    vb = plugin_finding_to_vuln_finding(pf_b, plugin_id="builtin.web.headers")
+
+    assert "https://alpha.example.com/app" in va.description
+    assert "https://alpha.example.com/app" in va.evidence
+    assert va.finding_id != vb.finding_id
+
+    session = SessionState(target="multi")
+    added = merge_plugin_results_into_session(
+        session,
+        PluginResult(plugin_id="builtin.web.headers", findings=[pf_a, pf_b, pf_a]),
+    )
+    assert added == 2
+    assert len(session.findings) == 2

@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
-from bughunter.skills.loader import list_core_skills, list_specialized_skills, load_skill_by_name
+from bughunter.skills.loader import (
+    list_core_skills,
+    list_cybersecurity_skills,
+    list_root_skills,
+    list_specialized_skills,
+    load_skill_by_name,
+)
 
 # ── Intent → Skill mapping ─────────────────────────────────────────
 
@@ -19,6 +26,7 @@ SKILL_INTENT_MAP: dict[str, list[str]] = {
     "bypasswaf|wafbypass|waf bypass": ["waf-bypass"],
     # Specialized skills — original
     "webpentest|web penetration|website testing|webtest|web penetration testing|webpenetration": ["web-pentest"],
+    "find bugs|find bug|bug bounty|security audit": ["web-pentest"],
     "Android|android|apk|apptest": ["android-pentest"],
     # Specialized skills — from Sec-Skill
     "Reverse|reverse|Signaturerecover|burpreplay|jsSignature|Client reverse engineering|request chain|replay|Signature": ["client-reverse"],
@@ -56,7 +64,7 @@ SKILL_INTENT_MAP: dict[str, list[str]] = {
     # ctf-web: CTF Web attackKnowledge base
     "ctf|ctf|flag|weak comparison|Space bypass|Regular bypass|rce|Code audit|evalbypass|highlight_file": ["ctf-web"],
     "0e|md5bypass|preg_matchbypass|Typebypass|type juggling|weakType": ["ctf-web"],
-    "Encyclopedia|No echo|blind rce|Error 500 (Server Error)!!1500.That’s an error.There was an error. Please try again later.That’s all we know.|phpCode audit|sstiinjection": ["ctf-web"],
+    "Encyclopedia|No echo|blind rce|phpCode audit|sstiinjection": ["ctf-web"],
     # ctf-crypto: CTF cryptographic attackKnowledge base
     "rsaattack|small exponent|common mode attack|wiener|coppersmith|padding oracle": ["ctf-crypto"],
     "eccattack|boy group|discrete logarithm|ecdsa|ed25519|pohlig-hellman": ["ctf-crypto"],
@@ -75,13 +83,32 @@ SKILL_INTENT_MAP: dict[str, list[str]] = {
     "Cross-platform|usernameSearch|Identity association|githubtrack|bilibilitrack": ["osint-recon"],
     # Full/deep recon — trigger osint-recon for comprehensive 4-dimension collection
     "Comprehensive reconnaissance|deep reconnaissance|wholeReconnaissance|comprehensiveReconnaissance|deep collection|Gather basicsInfo": ["osint-recon"],
+    # ── Anthropic Cybersecurity Skills (817 skills from community repo) ─────
+    # These map domain-level intents to specific cybersecurity skill names.
+    # The full list is auto-discovered; these are high-signal routing hints.
+    "malware analysis|malware pcap|c2 traffic|malware network": ["analyzing-network-traffic-of-malware"],
+    "cobalt strike|beacon config|malleable c2": ["analyzing-cobalt-strike-beacon-configuration"],
+    "memory forensics|volatility|memory dump|ram analysis": ["analyzing-memory-dumps-with-volatility"],
+    "cloud security|aws pentesting|azure security|gcp security": ["auditing-aws-s3-bucket-security"],
+    "active directory|ad abuse|acl abuse|kerberoast|dcsync": ["analyzing-active-directory-acl-abuse"],
+    "disk forensics|disk image|dd image|dcfldd": ["acquiring-disk-image-with-dd-and-dcfldd"],
+    "browser forensics|browser history|web artifacts": ["analyzing-browser-forensics-with-hindsight"],
+    "certificate transparency|ct logs|phishing domains": ["analyzing-certificate-transparency-for-phishing"],
+    "apt|threat group|mitre navigator|campaign attribution": ["analyzing-apt-group-with-mitre-navigator"],
+    "dpapi|credential access|windows credentials": ["abusing-dpapi-for-credential-access"],
+    "shadow credentials|privesc|privilege escalation ad": ["abusing-shadow-credentials-for-privesc"],
+    "cmmc|compliance|nist 800-171": ["achieving-cmmc-level-2-compliance"],
+    "android malware|apk analysis|apktool": ["analyzing-android-malware-with-apktool"],
+    "bootkit|rootkit|firmware analysis": ["analyzing-bootkit-and-rootkit-samples"],
+    "azure logs|azure activity|cloud threat detection": ["analyzing-azure-activity-logs-for-threats"],
+    "api gateway|api security|api logs": ["analyzing-api-gateway-access-logs"],
 }
 
 
 class SkillDispatcher:
     """Dispatches user input to the most appropriate Skill."""
 
-    def dispatch(self, user_input: str) -> Optional[dict[str, Any]]:
+    def dispatch(self, user_input: str, *, allow_default: bool = True) -> Optional[dict[str, Any]]:
         """Match user input to a Skill and load it.
 
         Args:
@@ -91,24 +118,34 @@ class SkillDispatcher:
             Loaded skill dict, or None if no match found.
         """
         input_lower = user_input.lower()
+        # Strip URLs/domain tokens before intent matching so hostnames like "rrce.org"
+        # do not accidentally trigger short skill keywords such as "rce".
+        cleaned_intent = re.sub(
+            r"https?://\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b",
+            " ",
+            input_lower,
+        ).strip()
+        match_text = cleaned_intent if cleaned_intent else input_lower
 
         # Score each skill based on keyword matches
         scores: dict[str, float] = {}
 
         for pattern, skill_names in SKILL_INTENT_MAP.items():
             keywords = pattern.split("|")
-            match_count = sum(1 for kw in keywords if kw in input_lower)
+            match_count = sum(1 for kw in keywords if kw.lower() in match_text)
             if match_count > 0:
                 for skill_name in skill_names:
                     score = match_count / len(keywords)
-                    # Specialized skills get a 1.5x boost over core skills
-                    # to ensure more specific matches win over generic ones
+                    # Specialized skills get a 1.6x boost over core skills
+                    # to ensure more specific matches win over generic ones (and break ties)
                     skill = load_skill_by_name(skill_name)
                     if skill and skill.get("format") == "directory":
-                        score *= 1.5
+                        score *= 1.6
                     scores[skill_name] = scores.get(skill_name, 0) + score
 
         if not scores:
+            if not allow_default:
+                return None
             # Default to pentest-flow
             return load_skill_by_name("pentest-flow")
 
@@ -131,7 +168,11 @@ class SkillDispatcher:
                         "references": str(len(skill.get("references", []))),
                     }
                 )
-        for name in list_specialized_skills():
+        seen_names = set()
+        for name in list_specialized_skills() + list_root_skills():
+            if name in seen_names:
+                continue
+            seen_names.add(name)
             skill = load_skill_by_name(name)
             if skill:
                 skills.append(
@@ -143,4 +184,16 @@ class SkillDispatcher:
                         "references": str(len(skill.get("references", []))),
                     }
                 )
+        # Cybersecurity skills from Anthropic repo (show count summary)
+        cyber_names = list_cybersecurity_skills()
+        if cyber_names:
+            skills.append(
+                {
+                    "name": f"[Anthropic Cybersecurity Skills: {len(cyber_names)} skills]",
+                    "description": "817 structured cybersecurity skills mapped to MITRE ATT&CK, NIST CSF 2.0, ATLAS, D3FEND, AI RMF & F3",
+                    "type": "cybersecurity",
+                    "format": "directory",
+                    "references": "multi",
+                }
+            )
         return skills

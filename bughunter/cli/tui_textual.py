@@ -189,8 +189,11 @@ class SecondaryPopup(Vertical):
 
                 def _bg_fetch() -> None:
                     models = fetch_provider_models(base_url, api_key)
-                    # Schedule completion on the main thread
-                    self.app.call_later(lambda: self._finish_model_fetch(models))
+                    # Schedule completion safely on the main Textual thread
+                    try:
+                        self.app.call_from_thread(self._finish_model_fetch, models)
+                    except Exception:
+                        pass
 
                 threading.Thread(target=_bg_fetch, daemon=True).start()
 
@@ -563,6 +566,7 @@ def _h_start(session: dict[str, Any], args: str) -> str | None:
         def cb(yes):
             if yes:
                 session["_action"] = "launch"
+                session["_launch_after_confirm"] = True
         _set_prompt(session, "confirm", _("tui.confirm_deep_mode", mode=mode.label), cb)
         return None
     return "launch"
@@ -710,8 +714,6 @@ def _h_language(session: dict[str, Any], args: str) -> str | None:
 @_register_handler("sandbox")
 def _h_sandbox(session: dict[str, Any], args: str) -> str | None:
     """Manage the Kali Linux sandbox from the TUI."""
-    import asyncio
-
     from bughunter.agent.builtin_tools import _SANDBOX_SESSION_ID, _get_sandbox_manager
 
     manager = _get_sandbox_manager()
@@ -726,14 +728,13 @@ def _h_sandbox(session: dict[str, Any], args: str) -> str | None:
                 lines.append(f"{s.session_id}: {s.status} (port {s.ssh_port})")
             _set_prompt(session, "message", "\n".join(lines))
     elif args.lower() == "start":
-        try:
-            sess = asyncio.run(manager.start_sandbox(_SANDBOX_SESSION_ID))
-            if sess.status == "running":
-                _set_prompt(session, "message", f"Sandbox started: {sess.container_name} (SSH port {sess.ssh_port})")
-            else:
-                _set_prompt(session, "message", f"Sandbox failed to start (status: {sess.status})")
-        except Exception as e:
-            _set_prompt(session, "message", f"Error starting sandbox: {e}")
+        session["_sandbox_task"] = ("start", "")
+        _set_prompt(
+            session,
+            "loading",
+            "Starting Kali Linux sandbox...",
+            lambda msg: _set_prompt(session, "message", msg),
+        )
     elif args.lower() == "stop":
         try:
             ok = manager.stop_sandbox(_SANDBOX_SESSION_ID)
@@ -741,17 +742,44 @@ def _h_sandbox(session: dict[str, Any], args: str) -> str | None:
         except Exception as e:
             _set_prompt(session, "message", f"Error stopping sandbox: {e}")
     else:
-        # Execute command in sandbox
-        try:
-            asyncio.run(manager.start_sandbox(_SANDBOX_SESSION_ID))
-            result = asyncio.run(manager.execute_command(_SANDBOX_SESSION_ID, args, timeout=60))
-            if result:
-                output = result.stdout or result.stderr or "(no output)"
-                _set_prompt(session, "message", f"$ {args}\n[exit {result.exit_code}] {output}")
-            else:
-                _set_prompt(session, "message", "Sandbox command failed.")
-        except Exception as e:
-            _set_prompt(session, "message", f"Sandbox exec error: {e}")
+        session["_sandbox_task"] = ("exec", args)
+        _set_prompt(
+            session,
+            "loading",
+            f"Running in sandbox: {args}",
+            lambda msg: _set_prompt(session, "message", msg),
+        )
+    return None
+
+
+@_register_handler("budget")
+def _h_budget(session: dict[str, Any], args: str) -> str | None:
+    """View or set the scan time budget in the TUI."""
+    config = session["config"]
+    budget_arg = args.strip().lower()
+    if not budget_arg:
+        current = getattr(config.session, "scan_time_budget", 0)
+        if current > 0:
+            _set_prompt(
+                session,
+                "message",
+                f"⏱️ Time budget: {current} min (Quick {int(current*0.2)}m, Standard {int(current*0.4)}m, Deep {int(current*0.3)}m, Report {int(current*0.1)}m)",
+            )
+        else:
+            _set_prompt(session, "message", "⏱️ Time budget: unlimited. Use /budget <minutes> to set.")
+    elif budget_arg in ("off", "0"):
+        config.session.scan_time_budget = 0
+        _set_prompt(session, "message", "⏱️ Time budget disabled (unlimited).")
+    elif budget_arg.isdigit():
+        mins = int(budget_arg)
+        config.session.scan_time_budget = mins
+        _set_prompt(
+            session,
+            "message",
+            f"⏱️ Time budget set to {mins} min (Quick {int(mins*0.2)}m, Standard {int(mins*0.4)}m, Deep {int(mins*0.3)}m, Report {int(mins*0.1)}m)",
+        )
+    else:
+        _set_prompt(session, "message", "Invalid budget. Use /budget <minutes> (e.g. /budget 30) or /budget off.")
     return None
 
 
@@ -864,7 +892,10 @@ class DashboardScreen(Screen):
     def _dismiss_bar(self, msg_id: int) -> None:
         # [Added] 2026-06-10 Nyaecho - Only close status bar when current message ID matches, prevent old timers from overriding new messages
         if self._bar_msg_id == msg_id:
-            self.query_one("#status-bar").remove_class("-active")
+            try:
+                self.query_one("#status-bar").remove_class("-active")
+            except Exception:
+                pass
 
     # ── Input events ──
 
@@ -872,7 +903,10 @@ class DashboardScreen(Screen):
         if self._completing:
             return
         text = event.value or ""
-        palette = self.query_one(CommandPalette)
+        try:
+            palette = self.query_one(CommandPalette)
+        except Exception:
+            return
         if text.startswith("/"):
             word = text.lstrip("/")
             if " " not in word:
@@ -902,27 +936,34 @@ class DashboardScreen(Screen):
         if text.startswith("/"):
             result = _dispatch(self._s, text)
             if result == "quit":
+                self._s["_action"] = "quit"
                 self.app.exit()
+                return
             elif result == "launch":
                 self._s["_launch"] = False
-                draft = self._s.get("_last_draft")
                 continuing = self._s.pop("_continuing", False)
+                draft = self._s.get("_last_draft") if continuing else _draft_from_state(self._s["state"])
                 # [Modified] 2026-06-10 Nyaecho - Pass NL text to subprocess, Carry accumulated NL history for /continue
                 nl_text = self._s.pop("_nl_text", None)
                 self._start_execution(draft, continuing=continuing, nl_text=nl_text)
                 return
             elif result is None:
                 if self._s.pop("_show_popup", False):
+                    sandbox_task = self._s.pop("_sandbox_task", None)
                     popup = self.query_one(SecondaryPopup)
                     popup.show_for_prompt(self._s, on_done=self._post_popup_refresh)
+                    if sandbox_task is not None:
+                        action, cmd_arg = sandbox_task
+                        self.run_worker(
+                            self._run_sandbox_worker(action, cmd_arg, popup),
+                            exclusive=False,
+                        )
                     return
                 if self._s.get("_message"):
                     self._set_bar(self._s.pop("_message", ""), C_WARNING)
                 if self._s.pop("_needs_recompose", False):
-                    self._refresh_dash()
                     self.query_one("#cmd-input").clear()
-                    self.query_one("#cmd-input").placeholder = _("tui.slash_hint")
-                    self.app.recompose()
+                    self.call_next(self._recompose_and_refresh)
                     return
         elif text:
             # [Added] 2026-06-10 Nyaecho - TUINatural language driven: Plain text without slash prefix directly launches as NL prompt
@@ -1269,14 +1310,58 @@ class DashboardScreen(Screen):
 
         return "\n".join(lines)
 
+    async def _run_sandbox_worker(
+        self, action: str, cmd_arg: str, popup: SecondaryPopup
+    ) -> None:
+        """Execute async sandbox start/exec operations inside Textual's worker."""
+        from bughunter.agent.builtin_tools import _SANDBOX_SESSION_ID, _get_sandbox_manager
+
+        manager = _get_sandbox_manager()
+        try:
+            if action == "start":
+                sess = await manager.start_sandbox(_SANDBOX_SESSION_ID)
+                if sess.status == "running":
+                    msg = f"Sandbox started: {sess.container_name} (SSH port {sess.ssh_port})"
+                else:
+                    msg = f"Sandbox failed to start (status: {sess.status})"
+            else:
+                sess = await manager.start_sandbox(_SANDBOX_SESSION_ID)
+                if sess.status != "running":
+                    msg = f"Sandbox failed to start (status: {sess.status})"
+                else:
+                    result = await manager.execute_command(_SANDBOX_SESSION_ID, cmd_arg, timeout=60)
+                    if result:
+                        output = result.stdout or result.stderr or "(no output)"
+                        msg = f"$ {cmd_arg}\n[exit {result.exit_code}] {output}"
+                    else:
+                        msg = "Sandbox command failed."
+        except Exception as e:
+            msg = f"Sandbox error: {e}"
+        popup.complete_loading(msg)
+
+    async def _recompose_and_refresh(self) -> None:
+        """Recompose DashboardScreen and repopulate dashboard content."""
+        await self.recompose()
+        self._refresh_dash()
+        inp = self.query_one("#cmd-input", Input)
+        inp.placeholder = _("tui.slash_hint")
+        inp.focus()
+
     def _post_popup_refresh(self) -> None:
         # If language was switched via popup, refresh dashboard text immediately
         # then recompose the whole UI for full hot-reload (commit 201e8ec pattern).
         if self._s.pop("_needs_recompose", False):
-            self._refresh_dash()
             self.query_one("#cmd-input").clear()
-            self.query_one("#cmd-input").placeholder = _("tui.slash_hint")
-            self.app.recompose()
+            self.call_next(self._recompose_and_refresh)
+            return
+        if self._s.pop("_launch_after_confirm", False) or self._s.get("_action") == "launch":
+            self._s["_action"] = None
+            self._s["_launch"] = False
+            continuing = self._s.pop("_continuing", False)
+            draft = self._s.get("_last_draft") if continuing else _draft_from_state(self._s["state"])
+            nl_text = self._s.pop("_nl_text", None)
+            self.query_one("#cmd-input").clear()
+            self._start_execution(draft, continuing=continuing, nl_text=nl_text)
             return
         self._refresh_dash()
         self.query_one("#cmd-input").clear()

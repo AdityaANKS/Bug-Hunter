@@ -48,11 +48,15 @@ class PluginRuntime:
         plugin = plugin_cls()
 
         try:
-            raw = plugin.run(normalized_context)
-            if inspect.isawaitable(raw):
-                raw = await asyncio.wait_for(raw, timeout=timeout)
-            elif timeout is not None:
-                raw = await asyncio.wait_for(asyncio.to_thread(lambda: raw), timeout=timeout)
+            if inspect.iscoroutinefunction(plugin.run):
+                raw = await asyncio.wait_for(plugin.run(normalized_context), timeout=timeout)
+            else:
+                raw = await asyncio.wait_for(
+                    asyncio.to_thread(plugin.run, normalized_context),
+                    timeout=timeout,
+                )
+                if inspect.isawaitable(raw):
+                    raw = await asyncio.wait_for(raw, timeout=timeout)
         except (asyncio.TimeoutError, TimeoutError):
             # Python 3.10 Down asyncio.wait_for throw asyncio.TimeoutError(With the built-in TimeoutError
             # Not the same category,3.11 Merged only after starting), both are captured to ensure cross-Versionconsistent

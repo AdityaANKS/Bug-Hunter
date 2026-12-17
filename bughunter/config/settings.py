@@ -25,11 +25,13 @@ from .schema import (
     PROVIDER_PRESETS,
     BugHunterConfig,
     FallbackProviderConfig,
+    LLMConfig,
     LLMProvider,
     MCPServerConfig,
     MCPServersConfig,
     MCPTransportConfig,
     ModelPoolEntry,
+    ModelTier,
 )
 
 # ── Paths ──────────────────────────────────────────────────────────
@@ -80,6 +82,47 @@ def make_openai_client(api_key: str, base_url: str, timeout: float | None = None
     return OpenAI(**kwargs)
 
 
+def make_openai_client_for_tier(
+    config: BugHunterConfig,
+    tier: ModelTier,
+    timeout: float | None = None,
+) -> tuple[Any, str] | None:
+    """Create an OpenAI client configured for the specified model tier.
+
+    Uses BugHunterConfig.get_model_for_tier() to find the best model,
+    then resolves its API key and creates a client.
+
+    Returns:
+        (client, model_id) tuple, or None if no model is available for this tier.
+    """
+    entry = config.get_model_for_tier(tier)
+    if entry is None:
+        return None
+
+    # Resolve API key
+    api_key = ""
+    if entry.api_key_env:
+        api_key = os.environ.get(entry.api_key_env, "")
+    if not api_key and entry.base_url == config.llm.base_url:
+        api_key = config.llm.api_key
+    if not api_key:
+        # Try fallback providers
+        for fb in config.llm.fallback_providers:
+            if fb.base_url == entry.base_url:
+                api_key = fb.api_key
+                break
+    if not api_key:
+        api_key = config.llm.api_key  # Final fallback to primary
+
+    client = make_openai_client(
+        api_key=api_key,
+        base_url=entry.base_url or config.llm.base_url,
+        timeout=timeout,
+        llm_config=config.llm,
+    )
+    return client, entry.model
+
+
 # ── Load / Save ────────────────────────────────────────────────────
 
 
@@ -118,7 +161,10 @@ def save_config(config: BugHunterConfig) -> None:
     ensure_dirs()
     raw = config.model_dump(mode="json")
     # Remove default values to keep config clean
-    _strip_defaults(raw)
+    _strip_defaults(
+        raw,
+        env_auto_pool_snapshot=getattr(config.llm, "_env_auto_pool_snapshot", None),
+    )
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         yaml.dump(raw, f, default_flow_style=False, allow_unicode=True)
 
@@ -212,8 +258,16 @@ def _overlay_env(config: BugHunterConfig) -> BugHunterConfig:
     """
 
     def _env(suffix: str) -> str | None:
-        """Check BUGHUNTER_ prefix first, then BUGHUNTER_ fallback."""
-        return os.environ.get(f"BUGHUNTER_{suffix}") or os.environ.get(f"BUGHUNTER_{suffix}")
+        """Check BUGHUNTER_ prefix."""
+        return os.environ.get(f"BUGHUNTER_{suffix}")
+
+    llm_defaults = LLMConfig()
+    yaml_llm_explicit = (
+        config.llm.provider != llm_defaults.provider
+        or config.llm.model != llm_defaults.model
+        or config.llm.base_url != llm_defaults.base_url
+    )
+    env_llm_explicit = bool(_env("LLM_MODEL") or _env("LLM_BASE_URL") or _env("LLM_PROVIDER"))
 
     # ── LLM ──────────────────────────────────────────────────────────
     if v := _env("LLM_API_KEY"):
@@ -368,55 +422,42 @@ def _overlay_env(config: BugHunterConfig) -> BugHunterConfig:
     if not config.llm.model_pool:
         _pool: list[ModelPoolEntry] = []
 
-        # NVIDIA models (via NVIDIA_API_KEY)
+        # NVIDIA models (via NVIDIA_API_KEY, or BUGHUNTER_LLM_API_KEY when primary is NVIDIA)
         nvidia_key_val = os.environ.get("NVIDIA_API_KEY", "")
+        nvidia_env_var = "NVIDIA_API_KEY"
+        if not nvidia_key_val:
+            primary_is_nvidia_pool = (
+                str(config.llm.provider).lower() == "nvidia"
+                or "nvidia" in str(config.llm.base_url or "").lower()
+            )
+            bh_llm_key = _env("LLM_API_KEY") or ""
+            if bh_llm_key and primary_is_nvidia_pool:
+                nvidia_key_val = bh_llm_key
+                nvidia_env_var = "BUGHUNTER_LLM_API_KEY"
+
         if nvidia_key_val:
             nvidia_base = "https://integrate.api.nvidia.com/v1"
             _pool.extend([
                 ModelPoolEntry(
-                    name="GLM 5.2",
+                    name="Kimi K3.1 Pro",
                     provider="nvidia",
-                    model="z-ai/glm-5.2",
+                    model="moonshotai/kimi-k3.1-pro",
                     role="primary",
                     tier=1,
-                    api_key_env="NVIDIA_API_KEY",
+                    api_key_env=nvidia_env_var,
                     base_url=nvidia_base,
+                    reasoning_effort="low",
                 ),
                 ModelPoolEntry(
-                    name="DeepSeek V4 Pro",
+                    name="Nemotron 3.5 Bolt E4B",
                     provider="nvidia",
-                    model="deepseek-ai/deepseek-v4-pro",
-                    role="secondary",
-                    tier=2,
-                    api_key_env="NVIDIA_API_KEY",
-                    base_url=nvidia_base,
-                ),
-                ModelPoolEntry(
-                    name="Kimi K2.6",
-                    provider="nvidia",
-                    model="moonshotai/kimi-k2.6",
-                    role="secondary",
-                    tier=3,
-                    api_key_env="NVIDIA_API_KEY",
-                    base_url=nvidia_base,
-                ),
-                ModelPoolEntry(
-                    name="MiniMax M3",
-                    provider="nvidia",
-                    model="minimaxai/minimax-m3",
-                    role="secondary",
-                    tier=4,
-                    api_key_env="NVIDIA_API_KEY",
-                    base_url=nvidia_base,
-                ),
-                ModelPoolEntry(
-                    name="Mistral Medium 3.5",
-                    provider="nvidia",
-                    model="mistralai/mistral-medium-3.5-128k",
+                    model="nvidia/nemotron-3.5-bolt-e4b",
                     role="fast",
-                    tier=5,
-                    api_key_env="NVIDIA_API_KEY",
+                    tier=2,
+                    api_key_env=nvidia_env_var,
                     base_url=nvidia_base,
+                    parallel_tool_calls=True,
+                    extra_body={"chat_template_kwargs": {"enable_thinking": True}},
                 ),
             ])
 
@@ -435,20 +476,11 @@ def _overlay_env(config: BugHunterConfig) -> BugHunterConfig:
                     base_url=or_base,
                 ),
                 ModelPoolEntry(
-                    name="GPT-OSS 120B",
+                    name="Gemma 4 31B",
                     provider="openrouter",
-                    model="openai/gpt-oss-120b:free",
+                    model="google/gemma-4-31b-it:free",
                     role="fallback",
                     tier=11,
-                    api_key_env="OPENROUTER_API_KEY",
-                    base_url=or_base,
-                ),
-                ModelPoolEntry(
-                    name="Poolside Laguna",
-                    provider="openrouter",
-                    model="poolside/laguna-m.1:free",
-                    role="fallback",
-                    tier=12,
                     api_key_env="OPENROUTER_API_KEY",
                     base_url=or_base,
                 ),
@@ -456,38 +488,64 @@ def _overlay_env(config: BugHunterConfig) -> BugHunterConfig:
 
         _pool.sort(key=lambda entry: entry.tier)
         config.llm.model_pool = _pool
-
-        # Set primary model from pool tier-1 entry
         if _pool:
+            config.llm._env_auto_pool_snapshot = [
+                entry.model_dump(mode="json") for entry in _pool
+            ]
+
+        # Set primary model from pool tier-1 entry only when neither config.yaml nor env explicitly set it
+        if (
+            _pool
+            and not yaml_llm_explicit
+            and not env_llm_explicit
+            and str(config.llm.provider).lower() not in ("custom", "llmprovider.custom")
+        ):
             primary = _pool[0]
+            config.llm.provider = primary.provider
             config.llm.model = primary.model
             if primary.base_url:
                 config.llm.base_url = primary.base_url
-            env_key = os.environ.get(primary.api_key_env, "")
-            if env_key:
+            if primary.reasoning_effort and not _env("LLM_REASONING_EFFORT"):
+                config.llm.reasoning_effort = primary.reasoning_effort
+            env_key = os.environ.get(primary.api_key_env, "") if primary.api_key_env else ""
+            if env_key and not config.llm.api_key:
                 config.llm.api_key = env_key
 
     return config
 
 
-def _strip_defaults(raw: dict) -> None:
+def _strip_defaults(
+    raw: dict,
+    *,
+    env_auto_pool_snapshot: list[dict[str, Any]] | None = None,
+) -> None:
     """Remove fields that match defaults to keep config file clean."""
     # Keep it simple — just strip known default values
-    if raw.get("llm", {}).get("api_key") == "":
-        raw["llm"].pop("api_key", None)
+    llm_raw = raw.get("llm", {})
+    if llm_raw.get("api_key") == "":
+        llm_raw.pop("api_key", None)
     # Don't strip base_url/model if provider is set — they may be provider-specific
-    # Only strip if still at NVIDIA defaults (the new built-in default)
-    if raw.get("llm", {}).get("provider") in ("nvidia", "openai"):
-        if raw.get("llm", {}).get("base_url") in (
-            "https://integrate.api.nvidia.com/v1",
-            "https://api.openai.com/v1",
-        ):
-            raw["llm"].pop("base_url", None)
-        if raw.get("llm", {}).get("model") in ("minimaxai/minimax-m3", "deepseek-ai/deepseek-v4-pro", "z-ai/glm-5.2", "gpt-4o"):
-            raw["llm"].pop("model", None)
+    # Only strip if still at NVIDIA or OpenAI defaults
+    provider = llm_raw.get("provider")
+    if provider in ("nvidia", "openai"):
+        default_base = (
+            "https://integrate.api.nvidia.com/v1"
+            if provider == "nvidia"
+            else "https://api.openai.com/v1"
+        )
+        default_model = "moonshotai/kimi-k3.1-pro" if provider == "nvidia" else "gpt-4o"
+        if llm_raw.get("base_url") == default_base:
+            llm_raw.pop("base_url", None)
+        if llm_raw.get("model") == default_model:
+            llm_raw.pop("model", None)
     # Strip auto-detected fallback providers (they are rebuilt from env each time)
-    raw.get("llm", {}).pop("fallback_providers", None)
-    raw.get("llm", {}).pop("model_pool", None)
+    llm_raw.pop("fallback_providers", None)
+    # Strip model_pool only if empty or still matching the untouched env-auto-built pool
+    pool_raw = llm_raw.get("model_pool")
+    if not pool_raw or (
+        env_auto_pool_snapshot is not None and pool_raw == env_auto_pool_snapshot
+    ):
+        llm_raw.pop("model_pool", None)
 
 
 # ── Provider Management ─────────────────────────────────────────────
@@ -517,7 +575,12 @@ def apply_provider_preset(config: BugHunterConfig, provider_name: str) -> BugHun
 
     # Auto-fill base_url and model only when switching providers
     # (or when they still match the old provider's defaults)
-    old_preset = PROVIDER_PRESETS.get(LLMProvider(old_provider)) if old_provider else None
+    old_preset = None
+    if old_provider:
+        try:
+            old_preset = PROVIDER_PRESETS.get(LLMProvider(old_provider.lower()))
+        except ValueError:
+            old_preset = None
 
     # Fill base_url: always fill from preset on provider switch
     if preset.get("base_url"):

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import os
+import socket
 import subprocess
 import time
 from contextlib import suppress
@@ -41,6 +44,7 @@ SSE_TRANSPORT_TYPES = frozenset({"sse", "sse-client", "sse_client", "sseclient"}
 _BENIGN_SHUTDOWN_KEYWORDS = (
     "cancel scope",
     "generator didn't stop",
+    "different task",
 )
 
 
@@ -181,6 +185,115 @@ class MCPLifecycleManager:
                 message=f"Port {port} is blocked by task constraints for url {url}",
                 suggestion="Remove the blocked port from the request or adjust constraints.",
             )
+
+        return None
+
+    @staticmethod
+    def _is_restricted_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return True
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped is not None:
+            return MCPLifecycleManager._is_restricted_ip(mapped)
+        return False
+
+    def _validate_fetch_ssrf(self, url: str) -> dict[str, Any] | None:
+        """Block SSRF attempts targeting loopback, private, link-local, or reserved addresses."""
+        raw_url = (url or "").strip()
+        try:
+            parsed = urlparse(raw_url)
+        except Exception:
+            parsed = None
+
+        scheme = (parsed.scheme or "").lower() if parsed else ""
+        host = (parsed.hostname or "").lower().rstrip(".") if parsed and parsed.hostname else ""
+        if scheme not in {"http", "https"} or not host:
+            return self._tool_result(
+                ok=False,
+                server="fetch",
+                tool="fetch",
+                execution_mode="local",
+                error_type="ssrf_blocked",
+                message=f"Blocked unsafe or invalid fetch URL: {url}",
+                suggestion="Provide an http:// or https:// URL with a valid hostname.",
+            )
+
+        allow_private_env = os.environ.get("BUGHUNTER_ALLOW_PRIVATE_FETCH", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        constraints = self._task_constraints
+        allowed_hosts = [
+            str(h).lower().rstrip(".")
+            for h in (getattr(constraints, "allowed_hosts", None) or [])
+        ]
+        if allow_private_env or (constraints is not None and host in allowed_hosts):
+            return None
+
+        if (
+            host in {"localhost", "localhost.localdomain"}
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+        ):
+            return self._tool_result(
+                ok=False,
+                server="fetch",
+                tool="fetch",
+                execution_mode="local",
+                error_type="ssrf_blocked",
+                message=f"Blocked SSRF attempt to local hostname: {host}",
+                suggestion="Add the host to task_constraints.allowed_hosts or set BUGHUNTER_ALLOW_PRIVATE_FETCH=1 if authorized.",
+            )
+
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+
+        if literal_ip is not None:
+            if self._is_restricted_ip(literal_ip):
+                return self._tool_result(
+                    ok=False,
+                    server="fetch",
+                    tool="fetch",
+                    execution_mode="local",
+                    error_type="ssrf_blocked",
+                    message=f"Blocked SSRF attempt to restricted IP address: {literal_ip}",
+                    suggestion="Add the host to task_constraints.allowed_hosts or set BUGHUNTER_ALLOW_PRIVATE_FETCH=1 if authorized.",
+                )
+            return None
+
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror:
+            return None
+        except Exception:
+            return None
+
+        for info in infos:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if self._is_restricted_ip(resolved_ip):
+                return self._tool_result(
+                    ok=False,
+                    server="fetch",
+                    tool="fetch",
+                    execution_mode="local",
+                    error_type="ssrf_blocked",
+                    message=f"Blocked SSRF attempt: {host} resolved to restricted address {resolved_ip}",
+                    suggestion="Add the host to task_constraints.allowed_hosts or set BUGHUNTER_ALLOW_PRIVATE_FETCH=1 if authorized.",
+                )
 
         return None
 
@@ -754,6 +867,15 @@ class MCPLifecycleManager:
                 await cm.__aexit__(None, None, None)
             raise
 
+        if hasattr(session, "list_tools"):
+            try:
+                tools = await session.list_tools()
+                tool_defs = self._normalize_mcp_tools(getattr(tools, "tools", []) or [])
+                if tool_defs:
+                    self._register_runtime_tools(server_name, tool_defs)
+            except Exception:
+                pass
+
         self._mcp_clients[server_name] = {
             "kind": "persistent-stdio",
             "config": config,
@@ -761,6 +883,8 @@ class MCPLifecycleManager:
             "session": session,
             "context_manager": cm,
         }
+        self.registry.set_server_running(server_name, running=True)
+        self.registry.set_server_health(server_name, HealthStatus.HEALTHY.value)
         return session
 
     async def _get_or_create_persistent_http_session(self, server_name: str) -> Any:
@@ -1137,6 +1261,28 @@ class MCPLifecycleManager:
                         "required": ["key"],
                     },
                 },
+                {
+                    "name": "search",
+                    "description": "Search persistent memory by keyword",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query string"},
+                        },
+                        "required": ["query"],
+                    },
+                },
+                {
+                    "name": "delete",
+                    "description": "Delete an entry from persistent memory",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string", "description": "Memory key to delete"},
+                        },
+                        "required": ["key"],
+                    },
+                },
             ],
             "chrome-devtools": [
                 {
@@ -1335,11 +1481,19 @@ class MCPLifecycleManager:
             loop = client_meta.get("loop")
             if loop is not None and not loop.is_closed():
                 try:
-                    future = asyncio.run_coroutine_threadsafe(
-                        self._aclose_session_meta(client_meta), loop
-                    )
-                    future.result(timeout=5)
-                except Exception:
+                    running_loop = None
+                    with suppress(RuntimeError):
+                        running_loop = asyncio.get_running_loop()
+                    if running_loop is loop:
+                        loop.create_task(self._aclose_session_meta(client_meta))
+                    elif loop.is_running():
+                        future = asyncio.run_coroutine_threadsafe(
+                            self._aclose_session_meta(client_meta), loop
+                        )
+                        future.result(timeout=5)
+                    else:
+                        loop.run_until_complete(self._aclose_session_meta(client_meta))
+                except BaseException:
                     pass
 
         proc = self._processes.pop(name, None)
@@ -1362,7 +1516,11 @@ class MCPLifecycleManager:
 
     def stop_all(self) -> None:
         """Stop all running MCP servers (synchronous)."""
-        names = set(self._processes.keys()) | set(self.registry.get_running_servers())
+        names = (
+            set(self._processes.keys())
+            | set(self._mcp_clients.keys())
+            | set(self.registry.get_running_servers())
+        )
         for name in names:
             self.stop_server(name)
 
@@ -1371,7 +1529,11 @@ class MCPLifecycleManager:
 
     async def astop_all(self) -> None:
         """Stop all running MCP servers from within an event loop."""
-        names = set(self._processes.keys()) | set(self.registry.get_running_servers())
+        names = (
+            set(self._processes.keys())
+            | set(self._mcp_clients.keys())
+            | set(self.registry.get_running_servers())
+        )
         for name in names:
             try:
                 await self.astop_server(name)
@@ -1442,7 +1604,23 @@ class MCPLifecycleManager:
                 if violation is not None:
                     self.registry.record_tool_call(server_name, success=False)
                     return violation
-                content = await self._call_fetch(arguments)
+                ssrf_violation = self._validate_fetch_ssrf(str(arguments.get("url", "") or "").strip())
+                if ssrf_violation is not None:
+                    self.registry.record_tool_call(server_name, success=False)
+                    return ssrf_violation
+                ok, content = await self._call_fetch(arguments)
+                if not ok:
+                    self.registry.record_tool_call(server_name, success=False)
+                    self.registry.set_server_error(server_name, content, error_type="fetch_error")
+                    return self._tool_result(
+                        ok=False,
+                        server=server_name,
+                        tool=tool_name,
+                        execution_mode=mode,
+                        error_type="fetch_error",
+                        message=content,
+                        suggestion="Verify the target URL is reachable and retry.",
+                    )
                 self.registry.record_tool_call(server_name, success=True)
                 self.registry.set_server_health(server_name, "healthy")
                 return self._tool_result(
@@ -1585,8 +1763,8 @@ class MCPLifecycleManager:
                 suggestion="Inspect the MCP service health and tool arguments, then retry.",
             )
 
-    async def _call_fetch(self, args: dict) -> str:
-        """Execute a fetch request using httpx."""
+    async def _call_fetch(self, args: dict) -> tuple[bool, str]:
+        """Execute a fetch request using httpx, returning (ok, content_or_error)."""
         try:
             import httpx
 
@@ -1606,12 +1784,12 @@ class MCPLifecycleManager:
             result = f"Status: {response.status_code}\n"
             result += f"Headers: {dict(response.headers)}\n"
             result += f"Body (first 2000 chars): {response.text[:2000]}"
-            return result
+            return True, result
 
         except ImportError:
-            return "[!] httpx Not installed, unable to execute fetch ask"
+            return False, "[!] httpx Not installed, unable to execute fetch ask"
         except Exception as e:
-            return f"[!] fetch askFailed: {e}"
+            return False, f"[!] fetch askFailed: {e}"
 
     async def _call_memory(self, tool_name: str, args: dict) -> str:
         """Execute a memory tool call (local implementation)."""
@@ -1625,6 +1803,16 @@ class MCPLifecycleManager:
         elif tool_name == "retrieve":
             value = store.retrieve(args.get("key", ""))
             return str(value) if value else "[-] not found"
+        elif tool_name == "search":
+            query = str(args.get("query", "") or "")
+            matches = store.search(query)
+            if not matches:
+                return "[-] no matching memory entries"
+            return "\n".join(f"- {key}: {val}" for key, val, _score in matches)
+        elif tool_name == "delete":
+            key = str(args.get("key", "") or "")
+            store.delete(key)
+            return f"[+] deleted: {key}"
         return "[!] unknown memory Tool"
 
     async def _call_attached_server(

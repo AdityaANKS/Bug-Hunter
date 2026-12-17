@@ -39,6 +39,8 @@ Desktop.ini
 sessions/
 reports/
 pocs/
+drafts/
+tests/.test_drafts/
 
 # Test / coverage
 .pytest_cache/
@@ -62,6 +64,7 @@ _test_report_raw.txt
 # Frontend build / deps
 frontend/node_modules/
 frontend/dist/
+bughunter/web/dist/
 frontend/.vite/
 frontend/.npm-cache/
 frontend/*.tsbuildinfo
@@ -72,6 +75,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
+
+# External skill corpus (optional local checkout)
+bughunter/skills/cybersecurity-skills/
 
 # AI tooling (local)
 .claude/

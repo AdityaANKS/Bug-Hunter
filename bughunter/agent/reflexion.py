@@ -188,8 +188,8 @@ class ReflexionEngine(BaseModel):
             return ""
 
         lines = [
-            "🔴 ReflectionError 500 (Server Error)!!1500.That’s an error.There was an error. Please try again later.That’s all we know.Failed,Mustchange strategy):",
-            "- Stop the current attackPathReplace the previous payload.",
+            "🔴 Reflection triggered (repeated failures, must change strategy):",
+            "- Stop the current attack path and replace the previous payload.",
             "- ReviewFailedRecord and clearly indicate which previous assumptions are likely to be wrong.",
             "- Replacing the next one payload Before, choose a substantively different attackPath/VulnerabilityType.",
             f"- Current upgrade level: L{self.get_escalation_level()}",
@@ -255,7 +255,27 @@ def classify_failure(response_text: str) -> FailureCategory | None:
     if not text.strip():
         return None
 
-    if any(pattern.lower() in text for pattern in FAILED_ACCESS_PATTERNS):
+    # Mask negative/absence phrases before matching "waf" / "blocked" -> ENV_CONSTRAINT
+    sanitized_for_env = text
+    for phrase in (
+        "no waf detected",
+        "no waf",
+        "without waf",
+        "not blocked",
+    ):
+        sanitized_for_env = sanitized_for_env.replace(phrase, " ")
+
+    path_absence_phrases = (
+        "vulnerability does not exist",
+        "not vulnerable",
+        "no injection",
+        "not injectable",
+        "false positive",
+    )
+    if any(phrase in text for phrase in path_absence_phrases):
+        return FailureCategory.PATH_ERROR
+
+    if any(pattern.lower() in sanitized_for_env for pattern in FAILED_ACCESS_PATTERNS):
         return FailureCategory.ENV_CONSTRAINT
 
     category_patterns = {
@@ -273,10 +293,10 @@ def classify_failure(response_text: str) -> FailureCategory | None:
             "connection refused",
             "bad gateway",
             "service unavailable",
-            # Mediumarts
+            # Chinese / normalized
             "intercepted",
-            "quiltFilter",
-            "quiltwaf",
+            "filtered out",
+            "waf blocked",
             "intercept",
             "FilterLose",
             "escape",
@@ -350,7 +370,8 @@ def classify_failure(response_text: str) -> FailureCategory | None:
     }
 
     for category, patterns in category_patterns.items():
-        if any(pattern in text for pattern in patterns):
+        haystack = sanitized_for_env if category == FailureCategory.ENV_CONSTRAINT else text
+        if any(pattern in haystack for pattern in patterns):
             return category
 
     return FailureCategory.UNKNOWN

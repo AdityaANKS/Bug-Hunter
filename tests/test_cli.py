@@ -104,6 +104,11 @@ class TestCLI:
             calls.append((target, snapshot_id))
             return original_apply(agent, target, snapshot_id=snapshot_id)
 
+        async def fake_chat(self, *args, **kwargs):
+            from bughunter.agent.runtime_state import AgentResult
+            return AgentResult(output="fake recon output", target="https://example.com")
+
+        monkeypatch.setattr("bughunter.agent.core.AgentCore.chat", fake_chat)
         monkeypatch.setattr(orchestrator_mod, "apply_target_state_to_agent", tracking_apply)
 
         result = runner.invoke(app, ["recon", "https://example.com"])
@@ -116,6 +121,11 @@ class TestCLI:
         from bughunter.agent.context import PentestPhase, SessionState
         from bughunter.cli.main import app
 
+        async def fake_chat(self, *args, **kwargs):
+            from bughunter.agent.runtime_state import AgentResult
+            return AgentResult(output="fake recon output", target="https://example.com")
+
+        monkeypatch.setattr("bughunter.agent.core.AgentCore.chat", fake_chat)
         monkeypatch.setattr(store_mod, "TARGETS_DIR", tmp_path / "targets")
         state = SessionState(target="https://example.com")
         state.advance_phase(PentestPhase.RECON)
@@ -384,6 +394,11 @@ class TestCLI:
         config.llm.api_key = "test-key"
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(cli_main, "load_config", lambda: config)
+
+        async def fake_orchestrated(*a, **kw):
+            return type("RunResult", (), {"summary": {"findings_count": 0}})()
+
+        monkeypatch.setattr(cli_main, "_run_cli_orchestrated_task", fake_orchestrated)
 
         result = runner.invoke(app, ["run", "https://example.com", "--allow-actions", "recon"])
         monkeypatch.undo()
@@ -859,9 +874,15 @@ class TestCLISubCommands:
         result = runner.invoke(app, ["repl", "--help"])
         assert result.exit_code == 0
 
-    def test_run_with_prompt_option(self, runner):
+    def test_run_with_prompt_option(self, runner, monkeypatch):
         # [Modify] 2026-06-10 Nyaecho - Add --prompt Option testing
+        import bughunter.cli.main as cli_main
         from bughunter.cli.main import app
+
+        async def fake_orchestrated(*a, **kw):
+            return type("RunResult", (), {"summary": {"findings_count": 0}})()
+
+        monkeypatch.setattr(cli_main, "_run_cli_orchestrated_task", fake_orchestrated)
 
         # Test that --prompt option is accepted and doesn't crash
         # We expect failure due to missing target, but the option should be parsed
@@ -869,4 +890,244 @@ class TestCLISubCommands:
         # Should not be a usage error (exit code 2)
         assert result.exit_code != 2
         # The command will fail for other reasons (no config, etc.), but that's okay
+
+
+class TestCLIRegressionsM3:
+    """Regression tests for M3 CLI, REPL, KB, Swarm, and Skill Browser fixes."""
+
+    @pytest.fixture
+    def runner(self):
+        return CliRunner()
+
+    def test_config_list_redacts_all_secrets(self, runner, monkeypatch):
+        import bughunter.cli.main as cli_main
+        from bughunter.cli.main import app
+        from bughunter.config.schema import BugHunterConfig, FallbackProviderConfig
+
+        config = BugHunterConfig()
+        config.llm.api_key = "sk-primary-secret-12345"
+        config.llm.tee.attestation_token = "tok-tee-secret-99999"
+        config.llm.fallback_providers = [
+            FallbackProviderConfig(
+                name="fb1",
+                api_key="sk-fb-secret-11111",
+                api_keys=["sk-pool-secret-22222", ""],
+                base_url="https://example.invalid/v1",
+            )
+        ]
+        config.recon.fofa_key = "fofa-secret-key"
+        config.recon.hunter_key = "hunter-secret-key"
+        config.recon.quake_key = "quake-secret-token"
+        config.recon.zoomeye_key = "zoomeye-secret-key"
+        config.recon.shodan_key = "shodan-secret-key"
+        config.recon.zerozone_key = "zerozone-secret-key"
+
+        monkeypatch.setattr(cli_main, "load_config", lambda: config)
+
+        result = runner.invoke(app, ["config", "list"])
+        assert result.exit_code == 0
+        for secret in (
+            "sk-primary-secret-12345",
+            "tok-tee-secret-99999",
+            "sk-fb-secret-11111",
+            "sk-pool-secret-22222",
+            "fofa-secret-key",
+            "hunter-secret-key",
+            "quake-secret-token",
+            "zoomeye-secret-key",
+            "shodan-secret-key",
+            "zerozone-secret-key",
+        ):
+            assert secret not in result.output
+        assert "***" in result.output
+
+    def test_kb_query_reads_category_and_description(self, runner, monkeypatch):
+        from bughunter.cli.main import app
+        from bughunter.kb.retriever import KnowledgeRetriever
+
+        monkeypatch.setattr(
+            KnowledgeRetriever,
+            "retrieve",
+            lambda self, query_text, top_k=5: [
+                {
+                    "_category": "techniques",
+                    "title": "SQL Injection Bypass",
+                    "description": "Use inline comments and case variation to bypass WAF rules.",
+                }
+            ],
+        )
+
+        result = runner.invoke(app, ["kb", "query", "sqli"])
+        assert result.exit_code == 0
+        assert "[techniques]" in result.output
+        assert "SQL Injection Bypass" in result.output
+        assert "inline comments" in result.output
+
+    def test_repl_deduplicates_only_when_tokens_streamed(self, runner, monkeypatch):
+        import bughunter.agent.core as agent_core
+        import bughunter.cli.main as cli_main
+        import bughunter.mcp.lifecycle as lifecycle_mod
+        from bughunter.agent.runtime_state import AgentResult
+        from bughunter.cli.main import app
+        from bughunter.config.schema import BugHunterConfig
+
+        config = BugHunterConfig()
+        config.llm.api_key = "test-key"
+        config.session.show_thinking = False
+        config.safety.sandbox_auto_start = False
+
+        monkeypatch.setattr(cli_main, "load_config", lambda: config)
+        monkeypatch.setattr(
+            lifecycle_mod.MCPLifecycleManager, "start_enabled_servers", lambda self: 0
+        )
+        monkeypatch.setattr(lifecycle_mod.MCPLifecycleManager, "stop_all", lambda self: None)
+
+        printed: list[str] = []
+        monkeypatch.setattr(
+            cli_main, "_print_agent_output", lambda out, cfg: printed.append(out)
+        )
+
+        # Turn 1: tokens streamed -> should NOT call _print_agent_output
+        # Turn 2: no tokens streamed (tool follow-up) -> SHOULD call _print_agent_output
+        turns = iter(["streamed", "unstreamed"])
+
+        async def fake_chat(self, user_input: str, target=None, stream_sink=None, **kwargs):
+            mode = next(turns)
+            if mode == "streamed":
+                if stream_sink is not None:
+                    stream_sink.on_content_token("streamed reply")
+                    stream_sink.on_stream_end()
+                return AgentResult(output="streamed reply")
+            return AgentResult(output="tool follow-up reply")
+
+        monkeypatch.setattr(agent_core.AgentCore, "chat", fake_chat)
+
+        result = runner.invoke(
+            app,
+            ["repl"],
+            input="hello\nexplain tool output\nexit\n",
+        )
+        assert result.exit_code == 0
+        assert printed == ["tool follow-up reply"]
+
+    def test_should_auto_pentest_conversational_vs_action(self):
+        from bughunter.cli.main import _should_auto_pentest
+
+        assert _should_auto_pentest("what is a sql injection vulnerability on example.com?", None) is False
+        assert _should_auto_pentest("explain how to scan example.com for xss", "example.com") is False
+        assert _should_auto_pentest("why does example.com have vulnerabilities?", "example.com") is False
+        assert _should_auto_pentest("tell me about recon on example.com", "example.com") is False
+        assert _should_auto_pentest("summarize findings for example.com", "example.com") is False
+        assert _should_auto_pentest("scan https://example.com for vulnerabilities", None) is True
+        assert _should_auto_pentest("rrce.org find bugs in it using the project.", None) is True
+        assert _should_auto_pentest("pentest example.com", None) is True
+        assert _should_auto_pentest("scan", "example.com") is True
+
+    def test_run_output_option_generates_report_file(self, runner, monkeypatch, tmp_path):
+        import bughunter.cli.main as cli_main
+        from bughunter.agent.context import SessionState, VulnerabilityFinding
+        from bughunter.cli.main import app
+        from bughunter.config.schema import BugHunterConfig
+
+        config = BugHunterConfig()
+        config.llm.api_key = "test-key"
+        config.session.engine = "rounds"
+        monkeypatch.setattr(cli_main, "load_config", lambda: config)
+
+        class DummyAgent:
+            def __init__(self):
+                self.session_state = SessionState(target="https://example.com")
+                f = VulnerabilityFinding(title="Reflected XSS", severity="High", vuln_type="XSS")
+                f.verified = True
+                f.verification_status = "verified"
+                self.session_state.add_finding(f)
+
+            async def auto_pentest(self, *args, **kwargs):
+                return []
+
+        async def fake_orchestrated(*, command, target, resume, snapshot, runner):
+            await runner(DummyAgent(), config)
+            return type("RunResult", (), {"summary": {"findings_count": 1}})()
+
+        monkeypatch.setattr(cli_main, "_run_cli_orchestrated_task", fake_orchestrated)
+
+        out_file = tmp_path / "out_report.html"
+        result = runner.invoke(app, ["run", "https://example.com", "--output", str(out_file)])
+        assert result.exit_code == 0
+        assert out_file.exists()
+        html = out_file.read_text(encoding="utf-8")
+        assert "Reflected XSS" in html
+
+    def test_report_target_mode_passes_format_and_output(self, runner, monkeypatch, tmp_path):
+        import bughunter.target_state.store as store_mod
+        from bughunter.agent.context import SessionState, VulnerabilityFinding
+        from bughunter.cli.main import app
+
+        monkeypatch.setattr(store_mod, "TARGETS_DIR", tmp_path / "targets")
+        state = SessionState(target="https://example.com")
+        finding = VulnerabilityFinding(title="XSS Check", severity="Medium", vuln_type="XSS")
+        finding.verified = True
+        finding.verification_status = "verified"
+        state.add_finding(finding)
+        store_mod.save_target_state("https://example.com", state, command="scan")
+
+        out_file = tmp_path / "target_report.html"
+        result = runner.invoke(
+            app,
+            [
+                "report",
+                "https://example.com",
+                "--target",
+                "--format",
+                "html",
+                "--output",
+                str(out_file),
+            ],
+        )
+        assert result.exit_code == 0
+        assert out_file.exists()
+        assert "<!doctype html>" in out_file.read_text(encoding="utf-8").lower()
+
+    def test_swarm_status_command(self, runner):
+        from bughunter.cli.main import app
+
+        result = runner.invoke(app, ["swarm", "status"])
+        assert result.exit_code == 0
+        assert "Swarm" in result.output
+        assert "recon" in result.output
+        assert "report" in result.output
+
+    def test_skill_browser_discovery_and_traversal_rejection(self):
+        from bughunter.cli.skill_browser import (
+            list_all_skills,
+            preview_skill,
+            search_skills,
+        )
+
+        listing = list_all_skills(max_display=50)
+        assert "recon" in listing
+        assert "web-pentest" in listing
+        assert "google-lighthouse" in listing
+
+        search_res = search_skills("lighthouse")
+        assert "google-lighthouse" in search_res
+
+        assert "Recon" in preview_skill("recon") or "recon" in preview_skill("recon").lower()
+        assert "Web" in preview_skill("web-pentest") or "web" in preview_skill("web-pentest").lower()
+        assert "Lighthouse" in preview_skill("google-lighthouse") or "lighthouse" in preview_skill("google-lighthouse").lower()
+
+        for payload in (
+            "../pyproject.toml",
+            "../../etc/passwd",
+            "..\\..\\Windows\\win.ini",
+            "..%2f..%2fpyproject.toml",
+            "..%5c..%5cpyproject.toml",
+            "/etc/passwd",
+            "recon\x00.md",
+            "..",
+            ".",
+        ):
+            res = preview_skill(payload)
+            assert "Invalid skill name" in res
+
 

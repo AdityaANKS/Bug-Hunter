@@ -23,7 +23,7 @@ def get_mcp_diagnostics() -> MCPDiagnosticsView:
             execution_mode = state.execution_mode if state else "placeholder"
             running = bool(state.running) if state else False
             tools = list(manager.registry.get_server_tools(name))
-            can_execute = execution_mode in {"local", "sdk", "subprocess", "sse"}
+            can_execute = execution_mode in {"local", "sdk", "subprocess", "sse", "http"}
 
             if execution_mode == "local":
                 local_count += 1

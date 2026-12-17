@@ -70,7 +70,7 @@ def validate_phase_transition(
 
 
 # purely local/KnowledgeTool: Disagree withTargetinteractive, not included「Actionscope」constraint
-LOCAL_META_TOOLS = {"load_skill_reference", "crypto_decode"}
+LOCAL_META_TOOLS = {"load_skill_reference", "search_cybersecurity_skills", "crypto_decode"}
 
 # truly represent「use」IntentAttack payload characteristics——and transmission method (HTTP method/network library) has nothing to do with
 EXPLOIT_PAYLOAD_MARKERS = [
@@ -145,6 +145,34 @@ def infer_tool_action(tool_name: str, args: dict[str, object]) -> str:
 
     if normalized_tool == "brute_force_login":
         return "scan"
+
+    if normalized_tool in {
+        "space_search",
+        "subdomain_enum",
+        "js_recon",
+        "dir_enum",
+        "httpx_probe",
+        "crawl_urls",
+        "web_read",
+        "web_search",
+        "web_ground",
+    }:
+        return "recon"
+
+    if normalized_tool in {
+        "unauth_test",
+        "nuclei_scan",
+        "ffuf_fuzz",
+        "param_discover",
+        "wpscan_scan",
+        "lighthouse_audit",
+        "msf_search",
+        "code_audit_scan",
+    }:
+        return "scan"
+
+    if normalized_tool in {"sqlmap_scan", "xss_scan", "msf_run"}:
+        return "exploit"
 
     if normalized_tool == "kali_sandbox_execute":
         cmd = str(args.get("command", "") or "").lower()

@@ -83,3 +83,27 @@ class RuntimeState:
 
     # Time-budgeted scan tracker (set by loop_controller when budget is active)
     scan_budget: Any = None
+
+    # Adaptive per-host rate limiter (lazily initialized on first sandbox/network call)
+    noise_governor: Any = None
+
+    # Cumulative LLM token and estimated spend counters
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+    # Live operator steering messages injected between rounds/explores
+    steer_messages: list[str] = field(default_factory=list)
+
+    def push_steer(self, message: str) -> None:
+        text = (message or "").strip()
+        if text:
+            self.steer_messages.append(text)
+
+    def drain_steer(self) -> list[str]:
+        if not self.steer_messages:
+            return []
+        drained = list(self.steer_messages)
+        self.steer_messages.clear()
+        return drained

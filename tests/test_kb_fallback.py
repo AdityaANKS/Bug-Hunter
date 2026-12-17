@@ -101,6 +101,25 @@ class TestKeywordRetriever:
         kw = KeywordRetriever(store)
         assert kw.has_data() is False
 
+    def test_keyword_retriever_filters_by_category_and_tags(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(retriever_mod, "CHROMADB_AVAILABLE", False)
+        store = _seed_store(tmp_path)
+        retriever = KnowledgeRetriever(store=store)
+
+        res_cat = retriever.retrieve("bypass waf", top_k=5, category="techniques")
+        assert res_cat and all(r.get("_category") == "techniques" for r in res_cat)
+
+        res_tag = retriever.retrieve("bypass waf", top_k=5, category="techniques", tags=["xss"])
+        assert [r["id"] for r in res_tag] == ["xss-bypass"]
+
+    def test_create_chunks_includes_audits(self):
+        chunks = retriever_mod._create_chunks({
+            "id": "google-lighthouse",
+            "title": "Google Lighthouse",
+            "audits": ["no-vulnerable-libraries", "csp-xss"],
+        })
+        assert any(c["chunk_type"] == "audits" and "csp-xss" in c["text"] for c in chunks)
+
 
 # ── Status reporting ─────────────────────────────────────────────────
 

@@ -72,6 +72,8 @@ class TaskSummary(BaseModel):
     executed_steps: int = 0
     resume_strategy: str = ""
     resume_reason: str = ""
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    token_usage: dict[str, Any] = Field(default_factory=dict)
     constraints: dict[str, Any] = Field(default_factory=dict)
     constraint_violations: list[str] = Field(default_factory=list)
     constraint_violation_events: list[dict[str, Any]] = Field(default_factory=list)
@@ -117,6 +119,8 @@ class TargetView(BaseModel):
     manual_review_count: int = 0
     resume_strategy: str = ""
     resume_reason: str = ""
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    token_usage: dict[str, Any] = Field(default_factory=dict)
     constraints: dict[str, Any] = Field(default_factory=dict)
     constraint_violations: list[str] = Field(default_factory=list)
     constraint_violation_events: list[dict[str, Any]] = Field(default_factory=list)
@@ -294,6 +298,7 @@ class SandboxSessionView(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
     last_activity: Optional[str] = None
     container_name: str = ""
+    error_message: Optional[str] = None
 
 
 class SandboxStartRequest(BaseModel):
@@ -322,3 +327,30 @@ class SandboxCommandResult(BaseModel):
     exit_code: int = -1
     duration_ms: int = 0
     truncated: bool = False
+
+
+class SwarmScanRequest(BaseModel):
+    target: str
+    scope: Optional[list[str]] = None
+    exploration_bias: float = 1.0
+    max_duration_seconds: float = 180.0
+
+
+class OsintSearchRequest(BaseModel):
+    target: str
+    providers: Optional[list[str]] = None
+
+
+class TaskSteerRequest(BaseModel):
+    message: str = Field(..., min_length=1, description="Live operator steering directive")
+
+
+class FindingTriageRequest(BaseModel):
+    finding_id: str = Field(..., min_length=1)
+    status: Literal["verified", "rejected", "dismissed", "pending", "manual_review", "needs_manual_review"]
+    note: str = ""
+
+
+class FindingMergeRequest(BaseModel):
+    primary_id: str = Field(..., min_length=1)
+    duplicate_ids: list[str] = Field(default_factory=list)

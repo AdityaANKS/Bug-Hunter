@@ -16,6 +16,8 @@ from bughunter.config.settings import SKILLS_DIR
 
 _CORE_SKILLS_DIR = Path(__file__).parent / "core"
 _SPECIALIZED_SKILLS_DIR = Path(__file__).parent / "specialized"
+_ROOT_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
+_CYBERSECURITY_SKILLS_DIR = Path(__file__).parent / "cybersecurity-skills" / "skills"
 
 
 def _is_directory_skill(path: Path) -> bool:
@@ -51,6 +53,19 @@ def load_core_skill(name: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def load_root_skill(name: str) -> Optional[dict[str, Any]]:
+    """Load a skill from the repository root skills/ directory."""
+    if not _ROOT_SKILLS_DIR.exists():
+        return None
+    skill_dir = _ROOT_SKILLS_DIR / name
+    if _is_directory_skill(skill_dir):
+        return _parse_skill_directory(skill_dir)
+    skill_file = _ROOT_SKILLS_DIR / f"{name}.md"
+    if _is_flat_skill(skill_file):
+        return _parse_skill_file(skill_file)
+    return None
+
+
 def load_specialized_skill(name: str) -> Optional[dict[str, Any]]:
     """Load a specialized skill by name."""
     # Try directory format first
@@ -63,6 +78,15 @@ def load_specialized_skill(name: str) -> Optional[dict[str, Any]]:
     if _is_flat_skill(skill_file):
         return _parse_skill_file(skill_file)
 
+    # Fall back to repo-root skills/ directory (e.g. google-lighthouse)
+    return load_root_skill(name)
+
+
+def load_cybersecurity_skill(name: str) -> Optional[dict[str, Any]]:
+    """Load a cybersecurity skill by name (from Anthropic Cybersecurity Skills repo)."""
+    skill_dir = _CYBERSECURITY_SKILLS_DIR / name
+    if _is_directory_skill(skill_dir):
+        return _parse_skill_directory(skill_dir)
     return None
 
 
@@ -107,6 +131,30 @@ def list_specialized_skills() -> list[str]:
     return sorted(names)
 
 
+def list_root_skills() -> list[str]:
+    """List skill names in the repository root skills/ directory."""
+    if not _ROOT_SKILLS_DIR.exists():
+        return []
+    names = set()
+    for child in _ROOT_SKILLS_DIR.iterdir():
+        if _is_directory_skill(child):
+            names.add(child.name)
+        elif _is_flat_skill(child) and child.suffix == ".md":
+            names.add(child.stem)
+    return sorted(names)
+
+
+def list_cybersecurity_skills() -> list[str]:
+    """List all available cybersecurity skill names (from Anthropic repo)."""
+    if not _CYBERSECURITY_SKILLS_DIR.exists():
+        return []
+    names = set()
+    for child in _CYBERSECURITY_SKILLS_DIR.iterdir():
+        if _is_directory_skill(child):
+            names.add(child.name)
+    return sorted(names)
+
+
 def list_custom_skills() -> list[str]:
     """List all available custom skill names."""
     if not SKILLS_DIR.exists():
@@ -121,8 +169,8 @@ def list_custom_skills() -> list[str]:
 
 
 def load_skill_by_name(name: str) -> Optional[dict[str, Any]]:
-    """Load a skill by name, searching core → specialized → custom."""
-    for loader in [load_core_skill, load_specialized_skill, load_custom_skill]:
+    """Load a skill by name, searching core → specialized → cybersecurity → custom."""
+    for loader in [load_core_skill, load_specialized_skill, load_cybersecurity_skill, load_custom_skill]:
         result = loader(name)
         if result:
             return result

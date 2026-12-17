@@ -9,4 +9,4 @@ __all__ = ["__version__"]
 try:
     __version__ = version("bughunter")
 except PackageNotFoundError:
-    __version__ = "0.3.2"
+    __version__ = "1.0.0"

@@ -203,6 +203,7 @@
   "home.custom_ports": "Custom ports",
   "home.resume_previous": "Resume previous state",
   "home.bounds": "{count} bounds",
+  "home.auto_scope": "Auto scope",
   "home.hide_advanced": "Hide advanced",
   "home.advanced": "Advanced",
   "home.start": "Start",

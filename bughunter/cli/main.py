@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -73,10 +74,124 @@ from bughunter.target_state.store import (
 # at the top of the file imports after,app before definition
 
 
+# Vibe loading status phrases requested by user
+VIBE_PHRASES = [
+    "hack with vibe",
+    "inventing new hack",
+    "almost hacked",
+    "wikihacking",
+    "circling",
+    "round and round",
+    "hipnotezing hack",
+    "please work",
+    "finding everything",
+    "makeup before hack",
+]
+
+CIRCLING_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+TEXT_DOTS_ANIMATION = ["    ", ".   ", "..  ", "... ", "...."]
+
+
+class VibeLoadingSpinner:
+    """Animated circling spinner and text animation for CLI loading."""
+
+    def __init__(self, console: "Console") -> None:
+        self._console = console
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._message = "Thinking..."
+        self._detail = "Calling LLM API (scoped context: active)"
+        self._vibe_idx = 0
+
+    def start(self, message: str = "Thinking...", detail: str = "") -> None:
+        """Start the background circling and text animation."""
+        self.stop()
+        self._running = True
+        self._message = message
+        self._detail = detail or "Calling LLM API (scoped context: active)"
+        console_file = getattr(self._console, "file", sys.stdout)
+        if console_file is not sys.stdout:
+            self._console.print(f"[dim]{message}[/]")
+            return
+        self._thread = threading.Thread(target=self._animate, daemon=True)
+        self._thread.start()
+
+    def update(self, message: str, detail: str = "") -> None:
+        """Update current status message and detail."""
+        self._message = message
+        if detail:
+            self._detail = detail
+
+    def stop(self) -> None:
+        """Stop animation and clear the line."""
+        if self._running:
+            self._running = False
+            if self._thread and self._thread.is_alive():
+                self._thread.join(timeout=0.05)
+            console_file = getattr(self._console, "file", sys.stdout)
+            if console_file is sys.stdout:
+                try:
+                    sys.stdout.write("\r\033[K")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        self.stop()
+
+    def _animate(self) -> None:
+        """Animation loop running on background thread."""
+        frame_idx = 0
+        dots_idx = 0
+        vibe_change_counter = 0
+
+        is_tty = hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+
+        while self._running:
+            circling_frame = CIRCLING_SPINNER_FRAMES[frame_idx % len(CIRCLING_SPINNER_FRAMES)]
+            dots = TEXT_DOTS_ANIMATION[(dots_idx // 2) % len(TEXT_DOTS_ANIMATION)]
+            vibe_phrase = VIBE_PHRASES[self._vibe_idx % len(VIBE_PHRASES)]
+
+            if is_tty:
+                # Direct ANSI formatting for instant, flicker-free terminal updates
+                formatted = (
+                    f"\r\033[K\033[1;35m{circling_frame} ✨ [{vibe_phrase}{dots}]\033[0m "
+                    f"\033[2m│ {self._message} ({self._detail})\033[0m"
+                )
+                try:
+                    sys.stdout.write(formatted)
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+            else:
+                line = (
+                    f"\r[bold magenta]{circling_frame} ✨ [{vibe_phrase}{dots}][/bold magenta] "
+                    f"[dim]│ {self._message} ({self._detail})[/dim]"
+                )
+                try:
+                    with self._console.capture() as capture:
+                        self._console.print(line, end="")
+                    formatted = capture.get().rstrip("\r\n")
+                    sys.stdout.write("\r\033[K" + formatted)
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+
+            time.sleep(0.08)  # ~12.5 FPS smooth animation
+            frame_idx += 1
+            dots_idx += 1
+
+            vibe_change_counter += 1
+            if vibe_change_counter >= 150:  # Rotate vibe phrase every 12 seconds (150 frames @ 0.08s)
+                vibe_change_counter = 0
+                self._vibe_idx += 1
+
+
 class TerminalStreamSink:
     """CLI terminal stream renderer.
 
-    Implements StreamSink protocol for real-time terminal output.
+    Implements StreamSink protocol for real-time terminal output with
+    circling spinner animation, text loading animation, and vibe loading status messages.
     """
 
     def __init__(self, console: "Console", show_thinking: bool = True) -> None:
@@ -91,17 +206,27 @@ class TerminalStreamSink:
         self._status_printed = False
         self._in_thinking = False
         self._thinking_started = False
+        self.emitted_content = False
+        self._spinner = VibeLoadingSpinner(console)
 
     def on_status(self, message: str) -> None:
-        """Display status message like 'Thinking...'."""
-        if not self._show_thinking:
-            # Only show "Thinking..." when thinking is hidden
-            self._console.print(f"[dim]{message}[/dim] ", end="", soft_wrap=True)
-        # When show_thinking=True, skip "Thinking..." — we'll show actual tokens
+        """Display status message with animated circling spinner, vibe phrase, and short technical summary."""
+        # Build short loading summary of what's really happening behind the scenes
+        if message == "Thinking...":
+            detail = "Calling LLM API (scoped context: active)"
+        elif message == "Summarizing...":
+            detail = "Compressing tool outputs & updating Blackboard facts"
+        elif "Parallel" in message:
+            detail = "Executing concurrent specialist sub-agents"
+        else:
+            detail = message
+
+        self._spinner.start(message, detail)
         self._status_printed = True
 
     def on_thinking_token(self, token: str) -> None:
         """Receive thinking token — stream it live with visual styling."""
+        self._spinner.stop()
         if not self._show_thinking:
             return
         if not self._thinking_started:
@@ -115,6 +240,7 @@ class TerminalStreamSink:
 
     def on_content_token(self, token: str) -> None:
         """Receive content token."""
+        self._spinner.stop()
         # Transition from thinking → content
         if self._in_thinking:
             self._console.print()  # End thinking line
@@ -122,34 +248,46 @@ class TerminalStreamSink:
             self._in_thinking = False
             self._thinking_started = False
         elif self._status_printed:
-            self._console.print()  # Wrap to new line after "Thinking..."
             self._status_printed = False
+        if token:
+            self.emitted_content = True
         self._console.print(token, end="", soft_wrap=True)
 
     def on_tool_call(self, tool_name: str, args: str) -> None:
         """Display tool call notification."""
+        self._spinner.stop()
         if self._in_thinking:
             self._console.print()  # End thinking line before tool call
             self._in_thinking = False
             self._thinking_started = False
-        self._console.print()
-        self._console.print(f"[bold cyan]→ callTool: {tool_name}[/] {args[:100]}")
+        self._console.print(
+            f"\n[bold magenta]⚡ callTool: {tool_name}[/] {args[:100]}"
+        )
         self._status_printed = False
 
     def on_tool_result(self, result_summary: str) -> None:
         """Display tool result summary."""
-        self._console.print()
+        self._spinner.stop()
         if len(result_summary) > 200:
             result_summary = result_summary[:200] + "..."
-        self._console.print(f"[dim]→ ToolResult: {result_summary}[/]")
+        self._console.print(f"[dim]→ ToolResult: {result_summary}[/dim]")
 
     def on_stream_end(self) -> None:
         """Handle stream end."""
+        self.stop()
         if self._status_printed:
             self._status_printed = False
         self._in_thinking = False
         self._thinking_started = False
         self._console.print()
+
+    def stop(self) -> None:
+        """Stop background loading spinner immediately and clear line."""
+        if hasattr(self, "_spinner"):
+            self._spinner.stop()
+
+    def __del__(self) -> None:
+        self.stop()
 
 app = typer.Typer(
     name="bughunter",
@@ -214,7 +352,7 @@ def _make_solve_event_printer(target_console):
                 pass
             elif decision.get("intents"):
                 target_console.print(
-                    f"[cyan]◆ Reason:[/cyan] propose {len(decision['intents'])} newExploration direction"
+                    f"[cyan]◆ Reason:[/cyan] propose {len(decision['intents'])} new exploration direction(s)"
                 )
             else:
                 target_console.print("[dim]◆ Reason: No new direction is added yet[/dim]")
@@ -334,7 +472,9 @@ def _run_repl() -> None:
                 logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
                 try:
                     loop = asyncio.new_event_loop()
-                    session = loop.run_until_complete(sandbox_mgr.start_sandbox(_SANDBOX_SESSION_ID))
+                    session = loop.run_until_complete(
+                        sandbox_mgr.start_sandbox(_SANDBOX_SESSION_ID, start_reaper=False)
+                    )
                     loop.close()
                 except Exception:
                     return
@@ -346,7 +486,10 @@ def _run_repl() -> None:
                             f"(container={session.container_name}, ssh_port={session.ssh_port})"
                         )
                     else:
-                        console.print(f"[yellow][!] Kali Sandbox:[/] Failed to start (status: {session.status})")
+                        console.print(
+                            "[yellow][!] Kali Sandbox:[/] Docker is not running or sandbox unavailable. "
+                            "Start Docker Desktop if you wish to use Kali Linux sandbox tools."
+                        )
                 except Exception as e:
                     console.print(f"[yellow][!] Kali Sandbox:[/] {e}")
 
@@ -498,6 +641,39 @@ def _run_repl() -> None:
                         console.print(f"  - {tool}")
                 else:
                     console.print(_("cli.no_tools"))
+                continue
+
+            elif cmd_lower == "skills" or cmd_lower.startswith("skills "):
+                from bughunter.cli.skill_browser import (
+                    list_all_skills,
+                    preview_skill,
+                    search_skills,
+                )
+
+                skills_arg = user_input[6:].strip() if len(user_input) > 6 else ""
+                if not skills_arg:
+                    console.print(list_all_skills())
+                elif skills_arg.startswith("preview "):
+                    console.print(preview_skill(skills_arg[8:].strip()))
+                else:
+                    console.print(search_skills(skills_arg))
+                continue
+
+            elif cmd_lower == "proof" or cmd_lower.startswith("proof "):
+                from bughunter.agent.proof_collector import get_proof_collector
+                pc = get_proof_collector()
+                proof_arg = user_input[5:].strip() if len(user_input) > 5 else ""
+                if proof_arg == "clear":
+                    pc.clear_buffer()
+                    console.print("[green]✓[/] Proof evidence buffer cleared.")
+                elif proof_arg == "dir":
+                    console.print(f"[bold]📂 Proof directory:[/] {pc._base_dir}")
+                else:
+                    console.print("[bold]📋 Proof Collector Status[/]")
+                    console.print(f"  Evidence items buffered: [cyan]{pc.evidence_count}[/]")
+                    console.print(f"  Storage: [cyan]{pc._base_dir}[/]")
+                    console.print(f"  Target: [cyan]{pc._target or 'not set'}[/]")
+                    console.print("[dim]  Commands: proof clear | proof dir[/dim]")
                 continue
 
             elif cmd_lower.startswith("report"):
@@ -709,7 +885,9 @@ def _run_repl() -> None:
                 console.print(_("cli.auto_mode_exited"))
                 is_auto_mode = False
             elif auto_mode_active:
-                is_auto_mode = True
+                # Even in auto mode, re-evaluate each input.
+                # If user asks a question or types conversational text, route to chat.
+                is_auto_mode = _should_auto_pentest(user_input, current_target)
             else:
                 # Route to agent and detect whether this should be an autonomous loop
                 is_auto_mode = _should_auto_pentest(user_input, current_target)
@@ -749,34 +927,36 @@ def _run_repl() -> None:
                     if getattr(config.session, "engine", "solve") == "solve":
                         async def _run_auto():
                             sink = TerminalStreamSink(console, config.session.show_thinking)
-
-                            async def call():
-                                return await agent.solve(
-                                    user_input,
-                                    target=current_target,
-                                    max_steps=config.session.solve_max_steps,
-                                    max_intents=config.session.solve_max_intents,
-                                    max_tool_rounds=config.session.solve_max_tool_rounds,
-                                    stream_sink=sink,
-                                    on_event=_make_solve_event_printer(console),
-                                    time_budget_minutes=time_budget,
-                                )
-
-                            async def after_result(result):
-                                board = agent.context.state.board.get_summary()
-                                done = board.get("completed")
-                                console.print()
-                                console.print(
-                                    Panel(
-                                        f"{'✅ Goal achieved' if done else '⊘ Not achieved'} — "
-                                        f"facts={board.get('facts', 0)} intents={board.get('intents', 0)}\n"
-                                        f"reason: {board.get('complete_reason') or 'ExploreEnd'}",
-                                        title="Solve",
-                                        border_style="green" if done else "yellow",
+                            try:
+                                async def call():
+                                    return await agent.solve(
+                                        user_input,
+                                        target=current_target,
+                                        max_steps=config.session.solve_max_steps,
+                                        max_intents=config.session.solve_max_intents,
+                                        max_tool_rounds=config.session.solve_max_tool_rounds,
+                                        stream_sink=sink,
+                                        on_event=_make_solve_event_printer(console),
+                                        time_budget_minutes=time_budget,
                                     )
-                                )
 
-                            await _run_repl_agent_call(agent, call=call, after_result=after_result)
+                                async def after_result(result):
+                                    board = agent.context.state.board.get_summary()
+                                    done = board.get("completed")
+                                    console.print()
+                                    console.print(
+                                        Panel(
+                                            f"{'✅ Goal achieved' if done else '⊘ Not achieved'} — "
+                                            f"facts={board.get('facts', 0)} intents={board.get('intents', 0)}\n"
+                                            f"reason: {board.get('complete_reason') or 'ExploreEnd'}",
+                                            title="Solve",
+                                            border_style="green" if done else "yellow",
+                                        )
+                                    )
+
+                                await _run_repl_agent_call(agent, call=call, after_result=after_result)
+                            finally:
+                                sink.stop()
 
                         asyncio.run(_run_auto())
                         auto_mode_active = True
@@ -785,56 +965,59 @@ def _run_repl() -> None:
 
                     async def _run_auto():
                         sink = TerminalStreamSink(console, config.session.show_thinking)
-                        async def call():
-                            def on_step(round_num, result):
-                                nonlocal current_target, current_phase
-                                console.print(f"[dim]-- Round {round_num} --[/]")
-                                console.print()
-                                if result.target:
-                                    current_target = result.target
-                                if result.phase:
-                                    current_phase = result.phase
+                        try:
+                            async def call():
+                                def on_step(round_num, result):
+                                    nonlocal current_target, current_phase
+                                    console.print(f"[dim]-- Round {round_num} --[/]")
+                                    console.print()
+                                    if result.target:
+                                        current_target = result.target
+                                    if result.phase:
+                                        current_phase = result.phase
 
-                            return await agent.auto_pentest(
-                                user_input,
-                                target=current_target,
-                                max_rounds=config.session.max_rounds,
-                                on_step=on_step,
-                                stream_sink=sink,
-                                time_budget_minutes=time_budget,
-                            )
-
-                        async def after_result(results):
-                            if results:
-                                total_findings = len(agent.session_state.findings)
-                                total_steps = len(agent.session_state.executed_steps)
-                                console.print()
-                                console.print(
-                                    Panel(
-                                        f"{_('auto_pentest.finished')}\n"
-                                        f"{_('auto_pentest.rounds', rounds=len(results))}\n"
-                                        f"{_('auto_pentest.steps', steps=total_steps)}\n"
-                                        f"{_('auto_pentest.findings', findings=total_findings)}",
-                                        title=_("auto_pentest.title"),
-                                        border_style="green" if total_findings == 0 else "red",
-                                    )
+                                return await agent.auto_pentest(
+                                    user_input,
+                                    target=current_target,
+                                    max_rounds=config.session.max_rounds,
+                                    on_step=on_step,
+                                    stream_sink=sink,
+                                    time_budget_minutes=time_budget,
                                 )
 
-                                if any(
-                                    token in user_input.lower()
-                                    for token in (
-                                        "Output",
-                                        "Save",
-                                        "write to",
-                                        "Export",
-                                        "save",
-                                        "write",
-                                        "export",
+                            async def after_result(results):
+                                if results:
+                                    total_findings = len(agent.session_state.findings)
+                                    total_steps = len(agent.session_state.executed_steps)
+                                    console.print()
+                                    console.print(
+                                        Panel(
+                                            f"{_('auto_pentest.finished')}\n"
+                                            f"{_('auto_pentest.rounds', rounds=len(results))}\n"
+                                            f"{_('auto_pentest.steps', steps=total_steps)}\n"
+                                            f"{_('auto_pentest.findings', findings=total_findings)}",
+                                            title=_("auto_pentest.title"),
+                                            border_style="green" if total_findings == 0 else "red",
+                                        )
                                     )
-                                ):
-                                    _auto_save_recon_report(agent, user_input, config)
 
-                        await _run_repl_agent_call(agent, call=call, after_result=after_result)
+                                    if any(
+                                        token in user_input.lower()
+                                        for token in (
+                                            "Output",
+                                            "Save",
+                                            "write to",
+                                            "Export",
+                                            "save",
+                                            "write",
+                                            "export",
+                                        )
+                                    ):
+                                        _auto_save_recon_report(agent, user_input, config)
+
+                            await _run_repl_agent_call(agent, call=call, after_result=after_result)
+                        finally:
+                            sink.stop()
 
                     asyncio.run(_run_auto())
                     auto_mode_active = True
@@ -844,21 +1027,23 @@ def _run_repl() -> None:
                     # Single-turn chat
                     async def _run_agent():
                         sink = TerminalStreamSink(console, config.session.show_thinking)
-                        async def call():
-                            return await agent.chat(user_input, target=current_target, stream_sink=sink)
+                        try:
+                            async def call():
+                                return await agent.chat(user_input, target=current_target, stream_sink=sink)
 
-                        async def after_result(result):
-                            nonlocal current_target, current_phase
-                            if result:
-                                if result.target:
-                                    current_target = result.target
-                                if result.phase:
-                                    current_phase = result.phase
-                                # Comment out: streamingOutputPassed TerminalStreamSink Real-time display without repeated printing
-                                # if result.output:
-                                #     _print_agent_output(result.output, config)
+                            async def after_result(result):
+                                nonlocal current_target, current_phase
+                                if result:
+                                    if result.target:
+                                        current_target = result.target
+                                    if result.phase:
+                                        current_phase = result.phase
+                                    if result.output and not sink.emitted_content:
+                                        _print_agent_output(result.output, config)
 
-                        await _run_repl_agent_call(agent, call=call, after_result=after_result)
+                            await _run_repl_agent_call(agent, call=call, after_result=after_result)
+                        finally:
+                            sink.stop()
 
                     asyncio.run(_run_agent())
 
@@ -910,6 +1095,9 @@ def _print_help() -> None:
   {_("help.target")}
   {_("help.status")}
   {_("help.tools")}
+  [cyan]skills[/]            — Browse cybersecurity skills library
+  [cyan]skills [bold]<keyword>[/][/] — Search skills by keyword (e.g. skills sql injection)
+  [cyan]proof[/]             — Show proof collector status
   {_("help.report")}
   {_("help.think")}
   {_("help.think_on_off")}
@@ -931,6 +1119,12 @@ def _print_help() -> None:
   {_("help.sandbox_start")}
   {_("help.sandbox_stop")}
   {_("help.sandbox_exec")}
+
+ [bold]Web Research (Jina AI)[/]:
+  [dim]The agent can use these tools automatically during pentesting:[/dim]
+  [cyan]web_read[/]   — Scrape any URL to clean markdown (PDFs, JS pages, docs)
+  [cyan]web_search[/] — Search the web with full-content results
+  [cyan]web_ground[/] — Fact-check a statement against the web
 
  [bold]{_("help.auto_mode")}[/]:
   {_("help.auto_mode_desc")}
@@ -1210,7 +1404,7 @@ def _generate_report_for_target(
 
     state = load_target_state(target)
     if state:
-        path = generate_report_from_target_state(state)
+        path = generate_report_from_target_state(state, report_format=report_format)
         return str(path)
 
     session = SessionState(target=target)
@@ -1400,6 +1594,7 @@ def run(
         raise typer.Exit(1)
 
     board_holder: dict = {}
+    session_holder: dict = {}
 
     async def _run():
         async def runner(agent, shared_config):
@@ -1416,8 +1611,10 @@ def run(
                     on_event=_make_solve_event_printer(console),
                 )
                 board_holder["board"] = agent.context.state.board.get_summary()
+                if hasattr(agent, "session_state"):
+                    session_holder["session"] = agent.session_state
                 return result
-            return await agent.auto_pentest(
+            result = await agent.auto_pentest(
                 task_prompt,
                 target=target,
                 max_rounds=shared_config.session.max_rounds,
@@ -1428,6 +1625,9 @@ def run(
                 ),
                 stream_sink=sink,
             )
+            if hasattr(agent, "session_state"):
+                session_holder["session"] = agent.session_state
+            return result
 
         result = await _run_cli_orchestrated_task(
             command="run",
@@ -1449,6 +1649,32 @@ def run(
     else:
         total_findings = orchestrated.summary["findings_count"]
         console.print(_("cli.pentest_finished", findings=total_findings))
+
+    if output:
+        from bughunter.agent.context import SessionState
+        from bughunter.report.generator import generate_report, generate_report_from_target_state
+
+        report_format = (
+            "html" if output.lower().endswith(".html") else config.session.report_format
+        )
+        session_obj = session_holder.get("session")
+        if session_obj is not None:
+            report_path = generate_report(
+                session_obj, output_path=output, report_format=report_format
+            )
+        else:
+            saved_state = load_target_state(target)
+            if saved_state:
+                report_path = generate_report_from_target_state(
+                    saved_state, report_format=report_format, output_path=output
+                )
+            else:
+                report_path = generate_report(
+                    SessionState(target=target),
+                    output_path=output,
+                    report_format=report_format,
+                )
+        console.print(_("cli.report_generated", path=str(report_path)))
 
 
 @app.command()
@@ -1884,8 +2110,25 @@ def report(
     target_mode: bool = typer.Option(
         False, "--target", help="Interpret argument as target and generate report from target state"
     ),
+    report_format: Optional[str] = typer.Option(
+        None, "--format", "-f", help="Report format: markdown, html, json, or sarif"
+    ),
+    output: Optional[str] = typer.Option(
+        None, "--output", "-o", help="Output report file path"
+    ),
 ) -> None:
     """Generate a report from a session file or target state."""
+    out_lower = (output or "").lower()
+    inferred_fmt = (
+        "sarif"
+        if out_lower.endswith(".sarif.json") or out_lower.endswith(".sarif")
+        else "json"
+        if out_lower.endswith(".json")
+        else "html"
+        if out_lower.endswith(".html")
+        else None
+    )
+    resolved_format = report_format or inferred_fmt or load_config().session.report_format
     if target_mode:
         from bughunter.report.generator import generate_report_from_target_state
 
@@ -1893,11 +2136,20 @@ def report(
         if not state:
             err_console.print(f"[!] Target state not found: {session}")
             raise typer.Exit(1)
-        generate_report_from_target_state(state)
+        generate_report_from_target_state(
+            state, report_format=resolved_format, output_path=output
+        )
     else:
-        from bughunter.report.generator import generate_report_from_file
+        from pathlib import Path
 
-        generate_report_from_file(session)
+        from bughunter.agent.context import SessionState
+        from bughunter.report.generator import generate_report, generate_report_from_file
+
+        if output or report_format:
+            loaded = SessionState.load(Path(session))
+            generate_report(loaded, output_path=output, report_format=resolved_format)
+        else:
+            generate_report_from_file(session)
     console.print("[+] Report generated")
 
 
@@ -1935,13 +2187,39 @@ def config_get(
     console.print(f"{key} = {value}")
 
 
+def _is_sensitive_config_key(key_name: str) -> bool:
+    """Return True if a configuration key name holds a secret/credential."""
+    lower = key_name.lower()
+    return (
+        lower in {"api_key", "api_keys", "attestation_token"}
+        or lower.endswith("_key")
+        or "token" in lower
+        or "secret" in lower
+        or "password" in lower
+    )
+
+
+def _redact_config_secrets(obj, *, key_name: str = ""):
+    """Recursively redact secret values before printing configuration YAML."""
+    if isinstance(obj, dict):
+        return {
+            k: _redact_config_secrets(v, key_name=str(k))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_config_secrets(item, key_name=key_name) for item in obj]
+    if isinstance(obj, str) and key_name and _is_sensitive_config_key(key_name):
+        return "***" if obj else ""
+    return obj
+
+
 @config_app.command("list")
 def config_list() -> None:
     """List all configuration values."""
     import yaml as _yaml
 
     config = load_config()
-    raw = config.model_dump(mode="json")
+    raw = _redact_config_secrets(config.model_dump(mode="json"))
     console.print(_yaml.dump(raw, default_flow_style=False, allow_unicode=True))
 
 
@@ -2149,6 +2427,157 @@ app.add_typer(target_state_app, name="target-state")
 plugins_app = typer.Typer(help="Inspect and run vulnerability detection plugins")
 app.add_typer(plugins_app, name="plugins")
 
+# ── Swarm & Playbook Sub-apps ───────────────────────────────────────
+swarm_app = typer.Typer(help="Autonomous stigmergic pentest swarm commands")
+app.add_typer(swarm_app, name="swarm")
+
+playbook_app = typer.Typer(help="Declarative security playbook commands")
+app.add_typer(playbook_app, name="playbook")
+
+
+@swarm_app.command("scan")
+def swarm_scan_command(
+    target: str = typer.Argument(..., help="Authorized target domain, IP, or URL"),
+    scope: Optional[str] = typer.Option(None, "--scope", help="Comma-separated allowed target scope"),
+    exploration_bias: float = typer.Option(1.0, "--exploration-bias", help="Pheromone exploration bias (0.1 to 2.0)"),
+    max_time: float = typer.Option(120.0, "--max-time", help="Max swarm run time in seconds"),
+) -> None:
+    """Run an autonomous stigmergic pentest swarm campaign."""
+    import asyncio
+    import uuid
+
+    from bughunter.swarm import SwarmCoordinator
+
+    campaign_id = f"camp-{uuid.uuid4().hex[:8]}"
+    scope_list = [s.strip() for s in scope.split(",")] if scope else [target]
+
+    console.print(Panel(
+        f"[bold green]Starting BugHunter Swarm Campaign[/bold green]\n"
+        f"[cyan]Target:[/] {target} | [cyan]Campaign:[/] {campaign_id}\n"
+        f"[cyan]Scope:[/] {', '.join(scope_list)}\n"
+        f"[cyan]Exploration Bias:[/] {exploration_bias} | [cyan]Max Time:[/] {max_time}s",
+        title="🐝 BugHunter Swarm",
+        border_style="green",
+    ))
+
+    coordinator = SwarmCoordinator(
+        campaign_id=campaign_id,
+        target=target,
+        scope=scope_list,
+        exploration_bias=exploration_bias,
+        max_duration_seconds=max_time,
+    )
+
+    def on_event(event_name: str, payload: dict) -> None:
+        if event_name == "swarm_tick":
+            console.print(f"[dim]Swarm update:[/] {payload.get('total_findings', 0)} findings, {payload.get('active_signals', 0)} active signals, avg pheromone: {payload.get('average_pheromone', 0.0)}")
+        elif event_name == "swarm_cleaned":
+            console.print(f"[green]✓ Cleanup executed:[/] {len(payload.get('log', []))} items released")
+
+    report = asyncio.run(coordinator.run(on_event=on_event))
+    console.print()
+    console.print(Panel(report, title="📋 Final Swarm Assessment Report", border_style="cyan"))
+
+
+@swarm_app.command("status")
+def swarm_status_command() -> None:
+    """Report swarm engine readiness and available specialists."""
+    from rich.table import Table
+
+    from bughunter.swarm.agents.classifier import ClassifierSpecialist
+    from bughunter.swarm.agents.exploit import ExploitSpecialist
+    from bughunter.swarm.agents.nuclei_author import NucleiAuthorSpecialist
+    from bughunter.swarm.agents.recon import ReconSpecialist
+    from bughunter.swarm.agents.report import ReportSpecialist
+    from bughunter.swarm.safety import CleanupRegistry, ScopeGuard
+
+    try:
+        import cryptography  # noqa: F401
+
+        crypto_ready = True
+    except ImportError:
+        crypto_ready = False
+
+    scope_guard = ScopeGuard(allowed_targets=["example.com"])
+    cleanup = CleanupRegistry()
+    specialists = [
+        ReconSpecialist(scope_guard),
+        ClassifierSpecialist(),
+        ExploitSpecialist(scope_guard, cleanup),
+        NucleiAuthorSpecialist(),
+        ReportSpecialist(),
+    ]
+
+    table = Table(title="🐝 BugHunter Swarm Status", border_style="cyan")
+    table.add_column("Specialist", style="bold green")
+    table.add_column("Predicate", style="cyan")
+    table.add_column("Status", style="white")
+    for spec in specialists:
+        pred_desc = (
+            ", ".join(sorted(spec.predicate.finding_types))
+            if getattr(spec.predicate, "finding_types", None)
+            else "all"
+        )
+        table.add_row(spec.name, pred_desc, "ready")
+
+    console.print(
+        Panel(
+            f"Swarm Engine: [green]ready[/]\n"
+            f"Cryptographic Provenance (Ed25519): {'[green]available[/]' if crypto_ready else '[red]missing[/]'}\n"
+            f"Specialists Registered: [bold]{len(specialists)}[/]",
+            title="Swarm Readiness",
+            border_style="cyan",
+        )
+    )
+    console.print(table)
+
+
+@playbook_app.command("list")
+def playbook_list_command() -> None:
+    """List all available declarative playbooks."""
+    import glob
+    import os
+
+    import yaml
+    from rich.table import Table
+
+    playbook_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "playbooks")
+    files = glob.glob(os.path.join(playbook_dir, "*.yaml"))
+
+    table = Table(title="📖 Available Security Playbooks", border_style="cyan")
+    table.add_column("Name", style="bold green")
+    table.add_column("Version", style="cyan")
+    table.add_column("Target Type", style="yellow")
+    table.add_column("Description", style="white")
+
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8") as fh:
+                data = yaml.safe_load(fh)
+                table.add_row(
+                    data.get("name", os.path.basename(f)),
+                    str(data.get("version", "1.0.0")),
+                    data.get("target_type", "any"),
+                    data.get("description", "")[:80] + "...",
+                )
+        except Exception:
+            continue
+
+    console.print(table)
+
+
+@playbook_app.command("validate")
+def playbook_validate_command(path: str = typer.Argument(..., help="Path to playbook YAML file")) -> None:
+    """Validate a playbook YAML file schema."""
+    from bughunter.playbooks.engine import Playbook
+    try:
+        pb = Playbook.load_from_file(path)
+        console.print(f"[bold green]✓ Playbook '{pb.name}' (v{pb.version}) is valid![/] Total phases: {len(pb.phases)}")
+    except Exception as e:
+        console.print(f"[bold red]✗ Playbook validation error:[/] {e}")
+        raise typer.Exit(code=1)
+
+
 
 def _parse_kv_options(pairs: Optional[list[str]]) -> dict[str, object]:
     """Bundle --option key=value(repeatable) resolves to dict,value Priority press JSON parse."""
@@ -2322,6 +2751,13 @@ def plugins_run(
         console.print(f"[+] Merged {added} finding(s) into {session_file}")
 
 
+@kb_app.callback(invoke_without_command=True)
+def kb_main(ctx: typer.Context) -> None:
+    """Security knowledge base commands."""
+    if ctx.invoked_subcommand is None:
+        kb_status()
+
+
 @kb_app.command("update")
 def kb_update() -> None:
     """Update the knowledge base."""
@@ -2375,6 +2811,54 @@ def kb_status() -> None:
             border_style="cyan",
         )
     )
+
+
+@kb_app.command("query")
+def kb_query(
+    query_text: str = typer.Argument(..., help="Query string to search in Knowledge Base"),
+    top_k: int = typer.Option(5, help="Number of results to return"),
+) -> None:
+    """Search knowledge base with hybrid vector & TF-IDF search."""
+    from bughunter.kb.retriever import KnowledgeRetriever
+    from bughunter.kb.store import KnowledgeStore
+
+    store = KnowledgeStore()
+    retriever = KnowledgeRetriever(store=store)
+    results = retriever.retrieve(query_text, top_k=top_k)
+
+    console.print(f"[bold cyan]🔍 Knowledge Base Search results for:[/] {query_text}\n")
+    if not results:
+        console.print("[dim]No matching entries found in knowledge base.[/dim]")
+        return
+
+    for i, item in enumerate(results, 1):
+        if isinstance(item, dict):
+            cat = item.get("_category") or item.get("category") or "General"
+            title = item.get("title") or item.get("id") or "Entry"
+            content = (
+                item.get("content")
+                or item.get("description")
+                or item.get("text")
+                or ""
+            )
+        else:
+            cat = (
+                getattr(item, "_category", None)
+                or getattr(item, "category", "General")
+            )
+            title = getattr(item, "title", "Entry")
+            content = (
+                getattr(item, "content", None)
+                or getattr(item, "description", None)
+                or getattr(item, "text", "")
+            )
+        from rich.markup import escape as rich_escape
+
+        content_str = str(content or "")
+        console.print(
+            f"[bold green]#{i} \\[{rich_escape(str(cat))}][/bold green] {rich_escape(str(title))}"
+        )
+        console.print(f"   [dim]{rich_escape(content_str[:200])}...[/dim]\n")
 
 
 @target_state_app.command("list")
@@ -2509,111 +2993,73 @@ def target_state_clear_cmd(
 
 
 def _should_auto_pentest(user_input: str, current_target: Optional[str]) -> bool:
-    """Determine if user input should trigger autonomous pentest loop.
+    """Determine if user input should trigger autonomous pentest loop."""
+    input_lower = user_input.lower().strip()
 
-    Triggers when:
-    - User explicitly asks for a full pentest with a target
-    - User mentions a target plus action keywords like "Penetration Testing" or "hit"
-    - User asks to solve a CTF / find a flag with a target
-    - User asks for information gathering / recon / OSINT with a target
-    - A target is present + multi-step intent indicators
-    """
-    input_lower = user_input.lower()
+    # Explicit single-word action triggers when target is active
+    action_triggers = {"start", "begin", "go", "run", "launch", "execute", "test", "scan", "pentest", "solve"}
+    if current_target and input_lower in action_triggers:
+        return True
 
-    # Explicit auto-mode triggers
+    # ── Conversational queries → single turn chat (check BEFORE keyword scan) ──
+    conversational_patterns = [
+        "what ", "what's ", "why ", "why's ", "how ", "how's ",
+        "who ", "who's ", "where ", "where's ", "when ",
+        "can you", "could you", "tell me", "explain",
+        "summarize", "summary", "describe",
+        "give me", "show me", "help", "hi", "hello",
+        "thanks", "thank you", "don't ", "dont ",
+        "just ", "answer", "stop", "wait", "no ",
+    ]
+    if any(input_lower.startswith(p) for p in conversational_patterns):
+        return False
+
+    # ── Explicit pentest keywords ──
     auto_keywords = [
-        "Penetration Testing",
-        "conductPentest",
-        "DoPentest",
-        "hit",
-        "Comprehensive testing",
         "pentest",
+        "penetration test",
         "full test",
-        "auto",
-        "Autonomous Pentest Mode",
+        "full scan",
         "autonomous mode",
+        "auto mode",
         "find the flag",
-        "turn upflag",
-        "takeflag",
         "get flag",
         "find flag",
         "solve challenge",
-        "Do the questions",
-        "challenge",
-        "challenge",
         "ctf",
-        "weak password",
-        "blasting",
-        "bypass",
-        "bypass",
-        "brute",
-        "gather",
-        "collect",
-        "Reconnaissance",
+        "brute force",
+        "brute-force",
+        "directory scan",
+        "subdomain enum",
+        "enumerate",
         "reconnaissance",
         "recon",
-        "reconnaissance",
-        "social eng",
         "osint",
-        "intelligence",
-        "intelligence",
-        "AnalysisTarget",
-        "TargetAnalysis",
         "asset discovery",
-        "directory scan",
-        "detection",
-        "Explore",
-        "investigate",
-        "investigate",
-        "enumerate",
-        "comprehensiveAnalysis",
-        "depthAnalysis",
-        "detailedAnalysis",
-        "full scan",
-        "subdomain",
-        "subdomain",
+        "vulnerability",
+        "vulnerabilities",
+        "vuln",
+        "find vuln",
+        "find vulnerabilities",
+        "find bugs",
+        "find bug",
+        "bugs in",
+        "bug bounty",
+        "check for bugs",
+        "security audit",
+        "scan",
+        "exploit",
+        "start",
     ]
 
-    # Single-step queries should NOT trigger auto mode
-    single_step_keywords = [
-        "Generate report",
-        "report",
-        "help",
-        "Help",
-    ]
-
-    # If it's clearly a single-step query, don't auto-loop
-    # But if it also has auto keywords, still go auto (e.g. "collectInfoandGenerate report")
-    if any(kw in input_lower for kw in single_step_keywords) and not any(
-        kw in input_lower for kw in auto_keywords
-    ):
-        return False
-
-    # If it has auto-mode keywords, trigger auto loop
-    if any(kw in input_lower for kw in auto_keywords):
-        # Must have a target (either in input or already set)
-        has_target = bool(current_target) or bool(_extract_target_from_input(user_input))
-        return has_target
-
-    # Fallback: has target + multi-step intent -> auto
+    has_auto_keyword = any(kw in input_lower for kw in auto_keywords)
     has_target = bool(current_target) or bool(_extract_target_from_input(user_input))
-    if has_target:
-        multi_step_indicators = [
-            "and",
-            "Then",
-            "Output",
-            "Save",
-            "write to",
-            "Export",
-            "all",
-            "all",
-            "whole",
-            "detailed",
-        ]
-        if any(ind in input_lower for ind in multi_step_indicators):
-            return True
+
+    if has_auto_keyword and has_target:
+        return True
 
     return False
+
 
 
 def _extract_target_from_input(user_input: str) -> Optional[str]:
@@ -2882,6 +3328,98 @@ def web(
     from bughunter.web.app import create_app
 
     uvicorn.run(create_app(), host=host, port=port, log_level="info")
+
+
+@app.command("lighthouse")
+def lighthouse_cmd(
+    url: str = typer.Argument(..., help="Target URL to audit with Google Lighthouse (e.g. https://example.com)"),
+    preset: str = typer.Option("desktop", "--preset", "-p", help="Device emulation preset: desktop or mobile"),
+    categories: Optional[str] = typer.Option(None, "--categories", "-c", help="Comma-separated categories (performance, accessibility, best-practices, seo, pwa)"),
+    save: Optional[str] = typer.Option(None, "--save", "-s", help="Save full HTML/JSON report to a file path"),
+    json_output: bool = typer.Option(False, "--json", help="Output raw JSON instead of rich summary table"),
+    timeout: int = typer.Option(120, "--timeout", "-t", help="Audit timeout in seconds"),
+) -> None:
+    """Run Google Lighthouse web quality, performance, and client-side security audits."""
+    import asyncio
+
+    from rich.table import Table
+
+    from bughunter.tools.lighthouse import run_lighthouse_audit
+
+    console.print(f"[bold cyan]🚦 Launching Google Lighthouse audit against:[/] [bold]{url}[/]")
+    console.print(f"[dim]Preset: {preset} | Timeout: {timeout}s[/dim]\n")
+
+    cat_list = [c.strip() for c in categories.split(",")] if categories else None
+
+    with console.status("[bold green]Running Lighthouse Chrome audit in headless mode...[/]"):
+        result = asyncio.run(
+            run_lighthouse_audit(
+                url=url,
+                categories=cat_list,
+                preset=preset,
+                save_path=save,
+                timeout=timeout,
+            )
+        )
+
+    if not result.get("success"):
+        console.print(f"[bold red][!] Lighthouse Audit Failed:[/] {result.get('error')}")
+        raise typer.Exit(1)
+
+    if json_output:
+        import json as _json
+        console.print_json(_json.dumps(result))
+        return
+
+    scores = result.get("scores", {})
+    metrics = result.get("metrics", {})
+    findings = result.get("security_findings", [])
+
+    # Score Cards Table
+    score_table = Table(title="📊 Lighthouse Audit Scores", header_style="bold cyan")
+    score_table.add_column("Category", style="bold")
+    score_table.add_column("Score", justify="center")
+    score_table.add_column("Rating", justify="center")
+
+    for cat_name in ("performance", "accessibility", "best-practices", "seo", "pwa"):
+        if cat_name in scores and scores[cat_name] is not None:
+            sc = scores[cat_name]
+            style = "green" if sc >= 90 else "yellow" if sc >= 50 else "red"
+            rating = "Good" if sc >= 90 else "Needs Work" if sc >= 50 else "Poor"
+            score_table.add_row(cat_name.replace("-", " ").title(), f"[{style}]{sc} / 100[/{style}]", f"[{style}]{rating}[/{style}]")
+
+    console.print(score_table)
+    console.print()
+
+    # Metrics Table
+    metric_table = Table(title="⚡ Core Web Vitals & Metrics", header_style="bold magenta")
+    metric_table.add_column("Metric", style="bold")
+    metric_table.add_column("Value", justify="right")
+
+    metric_table.add_row("First Contentful Paint (FCP)", metrics.get("first_contentful_paint", "N/A"))
+    metric_table.add_row("Largest Contentful Paint (LCP)", metrics.get("largest_contentful_paint", "N/A"))
+    metric_table.add_row("Total Blocking Time (TBT)", metrics.get("total_blocking_time", "N/A"))
+    metric_table.add_row("Cumulative Layout Shift (CLS)", metrics.get("cumulative_layout_shift", "N/A"))
+    metric_table.add_row("Speed Index", metrics.get("speed_index", "N/A"))
+
+    console.print(metric_table)
+    console.print()
+
+    # Security Findings
+    if findings:
+        console.print(f"[bold red]🛡️ Security & Hardening Findings ({len(findings)} detected):[/]")
+        for i, f in enumerate(findings, 1):
+            sev = f.get("severity", "MEDIUM")
+            color = "red" if sev == "HIGH" else "yellow" if sev == "MEDIUM" else "blue"
+            console.print(f"  {i}. [{color}][{sev}][/{color}] [bold]{f.get('title')}[/] ({f.get('category')})")
+            console.print(f"     [dim]{f.get('description')}[/dim]")
+            if f.get("url"):
+                console.print(f"     [blue]Reference:[/] {f.get('url')}")
+    else:
+        console.print("[bold green]✓ No critical client-side security vulnerabilities detected by Lighthouse.[/]")
+
+    if result.get("saved_report"):
+        console.print(f"\n[bold green][+] Full visual report saved to:[/] [cyan]{result.get('saved_report')}[/]")
 
 
 if __name__ == "__main__":

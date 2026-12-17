@@ -210,3 +210,22 @@ async def test_runtime_converts_exception_to_result() -> None:
     assert result.ok is False
     assert result.error_type == "error"
     assert result.error == "RuntimeError: boom"
+
+
+@pytest.mark.asyncio
+async def test_runtime_sync_plugin_runs_in_thread_and_times_out() -> None:
+    import time
+
+    class SlowSyncPlugin(VulnPlugin):
+        plugin_id = "slow-sync"
+
+        def run(self, context: PluginContext) -> PluginResult:
+            time.sleep(0.25)
+            return PluginResult(plugin_id=self.plugin_id, stage=context.stage)
+
+    runtime = _runtime(SlowSyncPlugin, config=runtime_config(timeout=0.02))
+    result = await runtime.execute("slow-sync")
+
+    assert result.ok is False
+    assert result.error_type == "timeout"
+    assert result.error == "Plugin execution timed out"

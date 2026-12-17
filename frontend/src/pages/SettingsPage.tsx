@@ -230,6 +230,8 @@ export function SettingsPage({ initialSection = "basic", onOpenAdvanced }: Setti
                 <select value={reportFormat} onChange={(event) => setReportFormat(event.target.value as UiPreferences["reportFormat"])}>
                   <option value="markdown">Markdown</option>
                   <option value="html">HTML</option>
+                  <option value="json">JSON</option>
+                  <option value="sarif">SARIF 2.1.0</option>
                 </select>
               </label>
               <label className="check-row">

@@ -570,3 +570,82 @@ def test_smoke_event_loop_isolation():
 
 async def _noop():
     return None
+
+
+class TestM1LifecycleFixes:
+    @pytest.mark.asyncio
+    async def test_persistent_stdio_session_discovers_runtime_tools(self, monkeypatch):
+        import bughunter.mcp.lifecycle as lifecycle_mod
+
+        m = _manager()
+        cfg = MCPServerConfig(
+            name="custom-stdio",
+            enabled=True,
+            transport={"type": "stdio", "command": "echo", "args": ["ok"]},
+        )
+        m.config.mcp.servers["custom-stdio"] = cfg
+        m.registry.register_server("custom-stdio")
+
+        class FakeTool:
+            name = "discovered_tool"
+            description = "dynamic"
+            inputSchema = {"type": "object", "properties": {}}
+
+        class FakeListResult:
+            tools = [FakeTool()]
+
+        class FakeSession:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def initialize(self):
+                return None
+
+            async def list_tools(self):
+                return FakeListResult()
+
+        class FakeStdioCM:
+            async def __aenter__(self):
+                return (object(), object())
+
+            async def __aexit__(self, *args):
+                return None
+
+        monkeypatch.setattr(lifecycle_mod, "ClientSession", FakeSession)
+        monkeypatch.setattr(lifecycle_mod, "StdioServerParameters", lambda **kw: kw)
+        monkeypatch.setattr(lifecycle_mod, "stdio_client", lambda server: FakeStdioCM())
+
+        session = await m._get_or_create_persistent_stdio_session("custom-stdio")
+        assert session is not None
+        assert "discovered_tool" in m.list_available_tools()
+        await m.astop_server("custom-stdio")
+
+    @pytest.mark.asyncio
+    async def test_stop_server_same_running_loop_no_deadlock(self):
+        m = _manager()
+        m.registry.register_server("chrome-devtools")
+        m.registry.set_server_running("chrome-devtools", running=True)
+
+        closed = {"done": False}
+
+        class FakeSession:
+            async def __aexit__(self, exc_type, exc, tb):
+                closed["done"] = True
+
+        m._mcp_clients["chrome-devtools"] = {
+            "kind": "persistent-stdio",
+            "loop": asyncio.get_running_loop(),
+            "session": FakeSession(),
+            "context_manager": None,
+        }
+
+        m.stop_server("chrome-devtools")
+        await asyncio.sleep(0)
+        assert closed["done"] is True
+        assert m.registry.get_all_servers()["chrome-devtools"].running is False

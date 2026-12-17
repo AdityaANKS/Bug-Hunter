@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { generateTargetReport } from "../api/web";
+import { generateTargetReport, mergeTargetFindings, triageTargetFinding } from "../api/web";
 import { SectionCard } from "../components/SectionCard";
 import { useTargetPreviewQuery, useTargetQuery, useTargetsQuery } from "../hooks/queries";
 import { useT, type TFunction } from "../i18n";
@@ -31,6 +31,9 @@ interface FindingCard {
   impact: string;
   recommendation: string;
   type: string;
+  cvss?: number | null;
+  cwe?: string | null;
+  location?: string;
 }
 
 interface ActionCard {
@@ -87,6 +90,9 @@ function extractFindingCards(rawFindings: unknown, t: TFunction): FindingCard[] 
       impact: asText(raw.impact, asText(raw.risk, t("risk.impact_needs_review"))),
       recommendation: asText(raw.recommendation, asText(raw.remediation, t("risk.validate_patch"))),
       type: asText(raw.vuln_type, asText(raw.category, t("risk.uncategorized"))),
+      cvss: typeof raw.cvss === "number" ? raw.cvss : null,
+      cwe: typeof raw.cwe === "string" && raw.cwe.trim() ? raw.cwe : null,
+      location: typeof raw.location === "string" ? raw.location : "",
     };
   });
 }
@@ -136,6 +142,8 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
   const [generating, setGenerating] = useState(false);
   const [reportFormat, setReportFormat] = useState<UiPreferences["reportFormat"]>(() => loadUiPreferences().reportFormat);
   const [showRaw, setShowRaw] = useState(false);
+  const [triagingId, setTriagingId] = useState<string | null>(null);
+  const [selectedForMerge, setSelectedForMerge] = useState<string[]>([]);
 
   useEffect(() => subscribeUiPreferences((preferences) => {
     setReportFormat(preferences.reportFormat);
@@ -188,6 +196,46 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
       setError(err instanceof Error ? err.message : t("error.report_failed"));
     } finally {
       setGenerating(false);
+    }
+  }
+
+  async function handleTriage(findingId: string, status: "verified" | "rejected" | "pending" | "manual_review") {
+    if (!targetValue) return;
+    try {
+      setTriagingId(findingId);
+      setError(null);
+      await triageTargetFinding(targetValue, findingId, status);
+      await queryClient.invalidateQueries({ queryKey: ["target", targetValue] });
+      await queryClient.invalidateQueries({ queryKey: ["target-preview", targetValue] });
+      await queryClient.invalidateQueries({ queryKey: ["targets"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update finding status");
+    } finally {
+      setTriagingId(null);
+    }
+  }
+
+  function toggleMergeSelection(findingId: string) {
+    setSelectedForMerge((prev) =>
+      prev.includes(findingId) ? prev.filter((id) => id !== findingId) : [...prev, findingId],
+    );
+  }
+
+  async function handleMergeSelected() {
+    if (!targetValue || selectedForMerge.length < 2) return;
+    const [primaryId, ...duplicateIds] = selectedForMerge;
+    try {
+      setTriagingId(primaryId);
+      setError(null);
+      await mergeTargetFindings(targetValue, primaryId, duplicateIds);
+      setSelectedForMerge([]);
+      await queryClient.invalidateQueries({ queryKey: ["target", targetValue] });
+      await queryClient.invalidateQueries({ queryKey: ["target-preview", targetValue] });
+      await queryClient.invalidateQueries({ queryKey: ["targets"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to merge findings");
+    } finally {
+      setTriagingId(null);
     }
   }
 
@@ -289,7 +337,7 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
                 </div>
                 <div>
                   <span>{t("risk.format")}</span>
-                  <strong>{generatedReport.format === "html" ? "HTML" : "Markdown"}</strong>
+                  <strong>{generatedReport.format.toUpperCase()}</strong>
                 </div>
                 <div>
                   <span>{t("risk.path")}</span>
@@ -344,14 +392,34 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
 
       {target && (
         <div className="split-grid">
-          <SectionCard title={t("risk.findings")}>
+          <SectionCard
+            title={t("risk.findings")}
+            aside={selectedForMerge.length >= 2 ? (
+              <button type="button" className="secondary-btn inline-text-btn" onClick={() => void handleMergeSelected()}>
+                Merge {selectedForMerge.length} selected
+              </button>
+            ) : undefined}
+          >
             <div className="risk-list">
               {findings.length ? (
                 findings.map((finding) => (
                   <article key={finding.id} className="risk-item">
                     <div className="risk-item-head">
                       <div>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${finding.title} for merge`}
+                          checked={selectedForMerge.includes(finding.id)}
+                          onChange={() => toggleMergeSelection(finding.id)}
+                          style={{ marginRight: "8px" }}
+                        />
                         <span className={`severity-badge severity-${severityTone(finding.severity)}`}>{formatSeverityLabel(finding.severity)}</span>
+                        {finding.cvss !== null && finding.cvss !== undefined && (
+                          <span className="status-badge" style={{ marginLeft: "6px" }}>CVSS {finding.cvss.toFixed(1)}</span>
+                        )}
+                        {finding.cwe && (
+                          <span className="status-badge" style={{ marginLeft: "6px" }}>{finding.cwe}</span>
+                        )}
                         <h4>{finding.title}</h4>
                       </div>
                       <span className="status-badge">{formatFindingStatus(finding.status)}</span>
@@ -359,7 +427,7 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
                     <div className="risk-detail-grid">
                       <div>
                         <strong>{t("risk.type")}</strong>
-                        <span>{finding.type}</span>
+                        <span>{finding.type}{finding.location ? ` · ${finding.location}` : ""}</span>
                       </div>
                       <div>
                         <strong>{t("risk.evidence")}</strong>
@@ -373,6 +441,32 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
                         <strong>{t("risk.fix")}</strong>
                         <span>{finding.recommendation}</span>
                       </div>
+                    </div>
+                    <div className="button-row compact-row" style={{ marginTop: "8px" }}>
+                      <button
+                        type="button"
+                        className="text-btn inline-text-btn"
+                        disabled={triagingId === finding.id || finding.status === "verified"}
+                        onClick={() => void handleTriage(finding.id, "verified")}
+                      >
+                        Verify
+                      </button>
+                      <button
+                        type="button"
+                        className="text-btn inline-text-btn"
+                        disabled={triagingId === finding.id || finding.status === "needs_manual_review"}
+                        onClick={() => void handleTriage(finding.id, "manual_review")}
+                      >
+                        Manual review
+                      </button>
+                      <button
+                        type="button"
+                        className="text-btn inline-text-btn"
+                        disabled={triagingId === finding.id || finding.status === "rejected"}
+                        onClick={() => void handleTriage(finding.id, "rejected")}
+                      >
+                        Dismiss
+                      </button>
                     </div>
                   </article>
                 ))
@@ -412,6 +506,18 @@ export function RiskResultsPage({ selectedTarget, onSelectTarget, onOpenHome, on
                 <strong>{t("risk.scope")}</strong>
                 <span className="muted-inline">{formatConstraintSummary(target.constraints)}</span>
               </div>
+              {target.coverage && target.coverage.total_hosts > 0 && (
+                <div className="list-item">
+                  <strong>Attack surface coverage</strong>
+                  <span>{target.coverage.tested_hosts}/{target.coverage.total_hosts} hosts tested ({target.coverage.coverage_pct}%), {target.coverage.total_hits} tool runs</span>
+                </div>
+              )}
+              {target.token_usage && target.token_usage.total_tokens > 0 && (
+                <div className="list-item">
+                  <strong>Token &amp; cost usage</strong>
+                  <span>{target.token_usage.total_tokens.toLocaleString()} tokens (~${target.token_usage.estimated_cost_usd.toFixed(4)})</span>
+                </div>
+              )}
             </div>
           </SectionCard>
         </div>

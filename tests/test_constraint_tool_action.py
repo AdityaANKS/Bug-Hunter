@@ -52,3 +52,39 @@ def test_actual_exploit_payloads_still_blocked():
     for name, args in blocked_cases:
         violation = validate_tool_action(name, args, scope)
         assert violation is not None and "exploit" in violation, f"{name} should be blocked as exploit"
+
+
+def test_new_tools_action_classification():
+    recon_tools = [
+        "space_search",
+        "subdomain_enum",
+        "js_recon",
+        "dir_enum",
+        "httpx_probe",
+        "crawl_urls",
+        "web_read",
+        "web_search",
+        "web_ground",
+    ]
+    scan_tools = [
+        "unauth_test",
+        "nuclei_scan",
+        "ffuf_fuzz",
+        "param_discover",
+        "wpscan_scan",
+        "lighthouse_audit",
+    ]
+    exploit_tools = ["sqlmap_scan", "xss_scan"]
+
+    for tool in recon_tools:
+        assert infer_tool_action(tool, {}) == "recon", f"{tool} should classify as recon"
+    for tool in scan_tools:
+        assert infer_tool_action(tool, {}) == "scan", f"{tool} should classify as scan"
+    for tool in exploit_tools:
+        assert infer_tool_action(tool, {}) == "exploit", f"{tool} should classify as exploit"
+
+    # In recon+scan scope, exploit tools like sqlmap_scan/xss_scan are blocked
+    scope = _scope_recon_scan()
+    for tool in exploit_tools:
+        violation = validate_tool_action(tool, {}, scope)
+        assert violation is not None and "exploit" in violation

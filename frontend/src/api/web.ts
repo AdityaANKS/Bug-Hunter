@@ -2,8 +2,10 @@ import type {
   ConfigView,
   ConstraintAuditView,
   ConfigUpdateRequest,
+  CoverageSummary,
   MCPDiagnosticsView,
   ModelPoolEntry,
+  ReportFormat,
   ReportListItem,
   ReportContentView,
   SandboxCommandResult,
@@ -177,12 +179,46 @@ export function clearTargetState(target: string): Promise<{ status: string; targ
 
 export function generateTargetReport(
   target: string,
-  reportFormat: "markdown" | "html" = "markdown",
+  reportFormat: ReportFormat = "markdown",
 ): Promise<{ status: string; path: string }> {
   return requestJson("/api/reports/target", {
     method: "POST",
     body: JSON.stringify({ target, report_format: reportFormat }),
   });
+}
+
+export function steerTask(taskId: string, message: string): Promise<{ status: string; task_id: string; message: string }> {
+  return requestJson(`/api/tasks/${encodeURIComponent(taskId)}/steer`, {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function triageTargetFinding(
+  target: string,
+  findingId: string,
+  status: "verified" | "rejected" | "pending" | "manual_review",
+  note = "",
+): Promise<{ status: string; finding: Record<string, unknown> }> {
+  return requestJson(`/api/targets/${encodeURIComponent(target)}/findings/triage`, {
+    method: "POST",
+    body: JSON.stringify({ finding_id: findingId, status, note }),
+  });
+}
+
+export function mergeTargetFindings(
+  target: string,
+  primaryId: string,
+  duplicateIds: string[],
+): Promise<{ status: string; finding: Record<string, unknown> }> {
+  return requestJson(`/api/targets/${encodeURIComponent(target)}/findings/merge`, {
+    method: "POST",
+    body: JSON.stringify({ primary_id: primaryId, duplicate_ids: duplicateIds }),
+  });
+}
+
+export function getTargetCoverage(target: string): Promise<CoverageSummary> {
+  return requestJson<CoverageSummary>(`/api/targets/${encodeURIComponent(target)}/coverage`);
 }
 
 export function createTask(command: TaskCommand, target: string, resume: boolean, options: TaskOptions = {}): Promise<TaskRecord> {
@@ -217,6 +253,7 @@ export function openTaskStream(taskId: string, onEvent: (event: TaskEvent) => vo
   source.addEventListener("task_created", handler as EventListener);
   source.addEventListener("task_started", handler as EventListener);
   source.addEventListener("task_state_changed", handler as EventListener);
+  source.addEventListener("task_steer", handler as EventListener);
   source.addEventListener("round_output", handler as EventListener);
   source.addEventListener("cycle_completed", handler as EventListener);
   source.addEventListener("task_completed", handler as EventListener);
@@ -252,4 +289,69 @@ export function execSandboxCommand(
 
 export function stopSandbox(sessionId: string): Promise<{ status: string; session_id: string }> {
   return requestJson(`/api/sandbox/${sessionId}/stop`, { method: "POST" });
+}
+
+// ── Skills & Proofs API ──────────────────────────────────────────────
+
+export interface SkillsCategoriesView {
+  total_skills: number;
+  categories: Record<string, Array<{ name: string; title: string; description?: string; category: string }>>;
+}
+
+export interface SkillSearchResult {
+  name: string;
+  title: string;
+  description: string;
+  relevance_score: number;
+}
+
+export interface SkillPreviewView {
+  found: boolean;
+  name: string;
+  content: string;
+}
+
+export interface ProofListItem {
+  proof_id: string;
+  target: string;
+  finding_id: string;
+  finding_summary: string;
+  severity: string;
+  vuln_type: string;
+  evidence_count: number;
+  total_raw_bytes_saved: number;
+  assembled_at: string;
+  has_timeline: boolean;
+  path: string;
+}
+
+export interface ProofDetailView {
+  found: boolean;
+  proof_id: string;
+  target: string;
+  evidence: Record<string, any>;
+  timeline: string;
+  tool_outputs: Array<{ name: string; content: string }>;
+  error?: string;
+}
+
+export function getSkills(): Promise<SkillsCategoriesView> {
+  return requestJson<SkillsCategoriesView>("/api/skills");
+}
+
+export function searchSkills(query: string): Promise<SkillSearchResult[]> {
+  return requestJson<SkillSearchResult[]>(`/api/skills/search?q=${encodeURIComponent(query)}`);
+}
+
+export function getSkillPreview(skillName: string): Promise<SkillPreviewView> {
+  return requestJson<SkillPreviewView>(`/api/skills/preview/${encodeURIComponent(skillName)}`);
+}
+
+export function getProofs(target?: string): Promise<ProofListItem[]> {
+  const url = target ? `/api/proofs?target=${encodeURIComponent(target)}` : "/api/proofs";
+  return requestJson<ProofListItem[]>(url);
+}
+
+export function getProofDetail(target: string, proofId: string): Promise<ProofDetailView> {
+  return requestJson<ProofDetailView>(`/api/proofs/${encodeURIComponent(target)}/${encodeURIComponent(proofId)}`);
 }

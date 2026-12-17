@@ -1,0 +1,21 @@
+name: ctf-solver
+version: '1.0.0'
+description: High-intensity, fast-paced solver for CTF competitions and vulnerable challenge boxes.
+target_type: url
+variables:
+  exploration_bias: 1.5
+phases:
+  - name: aggressive_fuzzing
+    description: Rapidly enumerate services, hidden directories, and endpoints.
+    agents: [recon, classifier]
+    tools: [nmap, ffuf, arjun]
+    timeout_seconds: 300
+  - name: exploit_and_flag_capture
+    description: Exploit vulnerabilities, extract flags, and log proof.
+    agents: [exploit]
+    tools: [sqlmap, ysoserial, dotdotpwn]
+    timeout_seconds: 600
+  - name: writeup_generation
+    description: Produce complete challenge solve writeup.
+    agents: [report]
+    timeout_seconds: 180

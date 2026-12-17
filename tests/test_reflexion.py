@@ -14,6 +14,12 @@ def test_classify_failure_categories():
     assert classify_failure("") is None
 
 
+def test_classify_failure_ignores_negative_waf_phrases():
+    assert classify_failure("no waf detected on target") == FailureCategory.UNKNOWN
+    assert classify_failure("no waf, not vulnerable") == FailureCategory.PATH_ERROR
+    assert classify_failure("without waf protection, not blocked, false positive") == FailureCategory.PATH_ERROR
+
+
 def test_record_attempt_tracks_failures_and_success_resets_counters():
     engine = ReflexionEngine()
 

@@ -1,7 +1,9 @@
+import type { ReportFormat } from "../types/api";
+
 export interface UiPreferences {
   language: "zh-CN" | "en-US";
   defaultCheckMode: "quick" | "standard" | "deep" | "continuous";
-  reportFormat: "markdown" | "html";
+  reportFormat: ReportFormat;
   showTechnicalLogs: boolean;
   defaultBoundary: BoundaryDefaults;
 }
@@ -43,7 +45,7 @@ export function loadUiPreferences(): UiPreferences {
     return {
       language: parsed.language === "zh-CN" ? "zh-CN" : "en-US",
       defaultCheckMode: isCheckMode(parsed.defaultCheckMode) ? parsed.defaultCheckMode : DEFAULT_UI_PREFERENCES.defaultCheckMode,
-      reportFormat: parsed.reportFormat === "html" ? "html" : "markdown",
+      reportFormat: isReportFormat(parsed.reportFormat) ? parsed.reportFormat : "markdown",
       showTechnicalLogs: Boolean(parsed.showTechnicalLogs),
       defaultBoundary: normalizeBoundaryDefaults(parsed.defaultBoundary),
     };
@@ -77,6 +79,10 @@ export function subscribeUiPreferences(onChange: (preferences: UiPreferences) =>
 
 function isCheckMode(value: unknown): value is UiPreferences["defaultCheckMode"] {
   return value === "quick" || value === "standard" || value === "deep" || value === "continuous";
+}
+
+function isReportFormat(value: unknown): value is ReportFormat {
+  return value === "markdown" || value === "html" || value === "json" || value === "sarif";
 }
 
 function normalizeBoundaryDefaults(value: unknown): BoundaryDefaults {

@@ -143,3 +143,54 @@ class TestTruncateMessages:
         result = truncate_messages(msgs, max_tokens=10, min_recent=4)
         # Body has only 1 message <= min_recent, so nothing dropped
         assert result == msgs
+
+    def test_never_splits_tool_call_group_at_recent_boundary(self):
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "old " * 200},
+            {"role": "assistant", "content": "old reply " * 200},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "fetch", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "nmap", "arguments": "{}"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "resp1"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "resp2"},
+            {"role": "assistant", "content": "final answer"},
+        ]
+        # min_recent=3 would otherwise slice starting at call_1 (splitting assistant.tool_calls!)
+        result = truncate_messages(msgs, max_tokens=150, min_recent=3)
+        roles = [m["role"] for m in result]
+        assert "tool" in roles
+        for idx, msg in enumerate(result):
+            if msg["role"] == "tool":
+                # Must be preceded by assistant(tool_calls) or another tool from that group
+                assert idx > 0
+                prev_roles = [m["role"] for m in result[:idx]]
+                assert "assistant" in prev_roles
+                # Nearest preceding non-tool message must be assistant with tool_calls
+                owner = next(m for m in reversed(result[:idx]) if m["role"] != "tool")
+                assert owner["role"] == "assistant" and owner.get("tool_calls")
+
+    def test_drops_entire_middle_tool_group_atomically(self):
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "first " * 100},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_mid", "type": "function", "function": {"name": "fetch", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_mid", "content": "M" * 800},
+            {"role": "user", "content": "recent1"},
+            {"role": "assistant", "content": "recent2"},
+        ]
+        result = truncate_messages(msgs, max_tokens=120, min_recent=2)
+        assert not any(m.get("role") == "tool" for m in result)
+        assert not any(m.get("tool_calls") for m in result)
+        assert result[-2:] == msgs[-2:]

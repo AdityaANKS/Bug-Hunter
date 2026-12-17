@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from bughunter.agent.think_filter import strip_think_tags
+
 
 def detect_flag_claim(output: str) -> Optional[str]:
     """Detect if the LLM claims to have found a flag."""
@@ -24,31 +26,33 @@ def detect_flag_claim(output: str) -> Optional[str]:
 
 def update_ctf_state(agent, response_text: str, result_should_continue: bool) -> bool:
     """Update flag claim/verification state and return should_continue."""
+    clean_text = strip_think_tags(response_text or "")
+    clean_lower = clean_text.lower()
+
     if agent.runtime.claimed_flag and not agent.runtime.flag_verified:
-        verification_markers = [
-            "Verification Successful",
-            "Verification passed",
-            "Verified",
-            "RecurrenceSuccess",
-            "Confirmflag",
-            "verified",
-            "confirmed",
+        phrase_markers = [
+            "verification successful",
+            "verification passed",
+            "recurrencesuccess",
+            "confirmflag",
             "flagcorrect",
-            "submitSuccess",
-            "flag GetSuccess",
-            "flagGetSuccess",
-            "GetSuccess",
+            "submitsuccess",
+            "flag getsuccess",
+            "flaggetsuccess",
+            "getsuccess",
             "turn upflag",
             "flag found",
-            "SuccessGet",
-            "Gotflag",
-            "Got itflag",
-            "Successget",
-            "Successturn up",
-            "solve challengeComplete",
-            "solve challengeSuccess",
+            "successget",
+            "gotflag",
+            "got itflag",
+            "successturn up",
+            "solve challengecomplete",
+            "solve challengesuccess",
         ]
-        if any(marker in response_text.lower() for marker in verification_markers):
+        word_markers = ("verified", "confirmed")
+        if any(marker in clean_lower for marker in phrase_markers) or any(
+            re.search(rf"\b{word}\b", clean_lower) for word in word_markers
+        ):
             agent.runtime.flag_verified = True
 
     if agent.runtime.is_ctf_mode and agent.runtime.claimed_flag and not agent.runtime.flag_verified:
@@ -57,10 +61,10 @@ def update_ctf_state(agent, response_text: str, result_should_continue: bool) ->
         )
         if flag_in_notes_count >= 2:
             agent.runtime.flag_verified = True
-        elif flag_in_notes_count >= 1 and agent.runtime.claimed_flag in response_text:
+        elif flag_in_notes_count >= 1 and agent.runtime.claimed_flag in clean_text:
             agent.runtime.flag_verified = True
 
-    claimed_flag = detect_flag_claim(response_text)
+    claimed_flag = detect_flag_claim(clean_text)
     if claimed_flag:
         if not agent.runtime.claimed_flag:
             agent.runtime.claimed_flag = claimed_flag
@@ -83,7 +87,7 @@ def update_ctf_state(agent, response_text: str, result_should_continue: bool) ->
             result_should_continue = False
     if agent.runtime.flag_verified and agent.runtime.claimed_flag and result_should_continue:
         # Once the flag is verified, allow only a short wrap-up window.
-        if agent.runtime.post_flag_rounds >= 1 and "[done]" not in response_text.lower():
+        if agent.runtime.post_flag_rounds >= 1 and "[done]" not in clean_lower:
             result_should_continue = False
 
     return result_should_continue

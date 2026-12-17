@@ -557,6 +557,8 @@ class TestWebServices:
 
     @pytest.mark.asyncio
     async def test_web_task_service_blocks_run_when_allowed_actions_conflict(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
         import bughunter.web.services.task_service as task_service
         from bughunter.config.schema import BugHunterConfig
         from bughunter.web.schemas import TaskCreateRequest
@@ -564,6 +566,7 @@ class TestWebServices:
 
         config = BugHunterConfig()
         monkeypatch.setattr(task_service, "load_config", lambda: config)
+        monkeypatch.setattr(task_service, "_run_single_task", AsyncMock())
         monkeypatch.setattr(
             task_service,
             "_build_prompt_v2",
@@ -880,7 +883,7 @@ class TestWebApp:
         assert "reports.generate" in reports_source
         assert "reports.clear_filters" in reports_source
         assert "resetReportFilters" in reports_source
-        assert 'useState<"all" | "markdown" | "html">("all")' in reports_source
+        assert 'useState<"all" | ReportFormat>("all")' in reports_source
         assert "setKindFilter(preferences.reportFormat)" not in reports_source
         assert "await reportsQuery.refetch()" in reports_source
         assert "setSelectedPath(result.path)" in reports_source
@@ -1068,3 +1071,417 @@ class TestWebApp:
         diff = client.get("/api/target-diff/example.com", params={"from_snapshot_id": "snap_a"})
         assert diff.status_code == 200
         assert diff.json()["from_snapshot_id"] == "snap_a"
+
+    def test_web_path_traversal_blocked_across_endpoints(self, monkeypatch, tmp_path):
+        import bughunter.web.app as web_app
+        import bughunter.web.services.proof_service as proof_service
+
+        if not web_app.FASTAPI_AVAILABLE:
+            pytest.skip("FastAPI is not installed in this environment")
+
+        dist_dir = tmp_path / "dist"
+        static_dir = tmp_path / "static"
+        dist_dir.mkdir()
+        static_dir.mkdir()
+        (dist_dir / "index.html").write_text("dist", encoding="utf-8")
+        (static_dir / "index.html").write_text("static", encoding="utf-8")
+        secret_file = tmp_path / "secret.txt"
+        secret_file.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+
+        monkeypatch.setattr(web_app, "FRONTEND_DIST_DIR", dist_dir)
+        monkeypatch.setattr(web_app, "BUNDLED_DIST_DIR", dist_dir)
+        monkeypatch.setattr(web_app, "STATIC_DIR", static_dir)
+        monkeypatch.setattr(proof_service, "_get_proofs_dir", lambda: tmp_path / "proofs")
+
+        for bad_asset in [
+            "../secret.txt",
+            "..%2Fsecret.txt",
+            "..%5Csecret.txt",
+            "/etc/passwd",
+            "assets/..\\secret.txt",
+            "foo\x00bar",
+        ]:
+            with pytest.raises(PermissionError):
+                web_app.resolve_web_asset(bad_asset)
+
+        app = web_app.create_app()
+        client = pytest.importorskip("fastapi.testclient").TestClient(app)
+
+        for probe in [
+            "/..%2F..%2Fpyproject.toml",
+            "/..%5C..%5Cpyproject.toml",
+            "/assets/..%2F..%2Fpyproject.toml",
+            "/%252e%252e/pyproject.toml",
+            "/%252e%252e%252fpyproject.toml",
+            "/assets/%00index.html",
+            "/api/skills/preview/%2e%2e",
+            "/api/skills/preview/%252e%252e",
+            "/api/skills/preview/foo%00bar",
+            "/api/skills/preview/..%5C..%5C..%5C..%5Cskills%5Cgoogle-lighthouse",
+            "/api/skills/preview/..%2F..%2Fpyproject.toml",
+            "/api/proofs?target=..",
+            "/api/proofs?target=..%2Fetc",
+            "/api/proofs?target=%252e%252e",
+            "/api/proofs/..%5C/outside_proof",
+            "/api/proofs/example.com/..%5Coutside",
+            "/api/proofs/https://example.com/%252e%252e",
+            "/api/proofs/https://example.com/foo%00bar",
+            "/api/playbooks/%252e%252e",
+            "/api/playbooks/foo%00bar",
+            "/api/playbooks/..%5C..%5Cpyproject",
+            "/api/playbooks/..%2F..%2Fpyproject",
+        ]:
+            res = client.get(probe)
+            assert res.status_code in {400, 403, 404}, f"Expected block for {probe}, got {res.status_code}"
+            assert "TOP_SECRET_VALUE" not in res.text
+            assert "[project]" not in res.text
+
+        # Valid URL proof target still resolves cleanly via HTTP endpoints
+        proof_dir = tmp_path / "proofs" / "https___example.com" / "proof_001"
+        proof_dir.mkdir(parents=True)
+        (proof_dir / "evidence.json").write_text(
+            '{"finding_id": "f1", "finding_summary": "XSS", "severity": "High"}',
+            encoding="utf-8",
+        )
+        list_res = client.get("/api/proofs", params={"target": "https://example.com"})
+        assert list_res.status_code == 200
+        assert len(list_res.json()) == 1
+        detail_res = client.get("/api/proofs/https://example.com/proof_001")
+        assert detail_res.status_code == 200
+        assert detail_res.json()["found"] is True
+
+    def test_resolve_web_index_and_asset_uses_bundled_dist_fallback(self, monkeypatch, tmp_path):
+        import bughunter.web.app as web_app
+
+        missing_dist = tmp_path / "missing_dist"
+        bundled_dist = tmp_path / "bundled_dist"
+        static_dir = tmp_path / "static"
+        bundled_dist.mkdir()
+        static_dir.mkdir()
+        (bundled_dist / "index.html").write_text("bundled", encoding="utf-8")
+        (static_dir / "index.html").write_text("static", encoding="utf-8")
+        assets_dir = bundled_dist / "assets"
+        assets_dir.mkdir()
+        (assets_dir / "app.js").write_text("console.log('ok')", encoding="utf-8")
+
+        monkeypatch.setattr(web_app, "FRONTEND_DIST_DIR", missing_dist)
+        monkeypatch.setattr(web_app, "BUNDLED_DIST_DIR", bundled_dist)
+        monkeypatch.setattr(web_app, "STATIC_DIR", static_dir)
+
+        assert web_app.resolve_web_index() == bundled_dist / "index.html"
+        assert web_app.resolve_web_asset("assets/app.js") == assets_dir / "app.js"
+
+    def test_web_target_raw_and_snapshots_routes_not_shadowed(self, monkeypatch):
+        import bughunter.web.app as web_app
+
+        if not web_app.FASTAPI_AVAILABLE:
+            pytest.skip("FastAPI is not installed in this environment")
+
+        monkeypatch.setattr(web_app, "get_target_raw", lambda target: {"target": target, "raw": True})
+        monkeypatch.setattr(
+            web_app,
+            "get_snapshots",
+            lambda target: [
+                type("Snap", (), {"model_dump": lambda self, mode="json": {"snapshot_id": "snap_1"}})()
+            ],
+        )
+
+        app = web_app.create_app()
+        client = pytest.importorskip("fastapi.testclient").TestClient(app)
+
+        raw_res = client.get("/api/targets/https://example.com/raw")
+        assert raw_res.status_code == 200
+        assert raw_res.json()["raw"] is True
+
+        snap_res = client.get("/api/targets/https://example.com/snapshots")
+        assert snap_res.status_code == 200
+        assert snap_res.json()[0]["snapshot_id"] == "snap_1"
+
+    def test_skills_service_discovers_core_specialized_and_root_skills(self):
+        from bughunter.web.services.skills_service import (
+            get_skill_content,
+            get_skills_categories,
+            search_skills,
+        )
+
+        cats = get_skills_categories()
+        builtin_names = {item["name"] for item in cats["categories"].get("Built-in", [])}
+        assert "exploitation" in builtin_names
+        assert "web-pentest" in builtin_names
+        assert "google-lighthouse" in builtin_names
+
+        lighthouse_hits = search_skills("lighthouse")
+        assert any(item["name"] == "google-lighthouse" for item in lighthouse_hits)
+
+        core_content = get_skill_content("exploitation")
+        assert core_content["found"] is True
+        root_content = get_skill_content("google-lighthouse")
+        assert root_content["found"] is True
+
+    def test_proof_service_uses_config_dir_and_sanitizes_target(self, monkeypatch, tmp_path):
+        import json
+
+        import bughunter.config.settings as settings_mod
+        import bughunter.web.services.proof_service as proof_service
+
+        monkeypatch.setattr(settings_mod, "CONFIG_DIR", tmp_path)
+        sanitized = proof_service.sanitize_target_dir_name("https://example.com/api?id=1")
+        assert sanitized == "https___example.com_api_id=1".replace("=", "_")
+
+        proof_dir = tmp_path / "proofs" / proof_service.sanitize_target_dir_name("https://example.com") / "proof_001"
+        proof_dir.mkdir(parents=True)
+        (proof_dir / "evidence.json").write_text(
+            json.dumps({"finding_id": "f1", "finding_summary": "XSS", "severity": "High"}),
+            encoding="utf-8",
+        )
+        (proof_dir / "timeline.md").write_text("# Proof", encoding="utf-8")
+
+        listed = proof_service.list_proofs("https://example.com")
+        assert len(listed) == 1
+        assert listed[0]["proof_id"] == "proof_001"
+
+        detail = proof_service.get_proof_detail("https://example.com", "proof_001")
+        assert detail["found"] is True
+        assert detail["evidence"]["finding_id"] == "f1"
+
+    @pytest.mark.asyncio
+    async def test_web_task_manager_sse_no_duplicate_and_multi_subscriber(self, monkeypatch, tmp_path):
+        import bughunter.web.task_manager as task_manager_mod
+        from bughunter.web.schemas import TaskCreateRequest
+
+        monkeypatch.setattr(task_manager_mod, "WEB_TASKS_FILE", tmp_path / "tasks.json")
+        monkeypatch.setattr(task_manager_mod, "ensure_dirs", lambda: None)
+
+        manager = task_manager_mod.WebTaskManager()
+        record = manager.create_task(TaskCreateRequest(command="recon", target="https://example.com"))
+        manager.set_running(record.task_id)
+        manager.publish(record.task_id, "round_output", {"round": 1})
+
+        sub1_events = []
+        sub2_events = []
+
+        async def collect(out):
+            async for evt in manager.stream_events(record.task_id):
+                out.append(evt.event)
+
+        t1 = pytest.importorskip("asyncio").create_task(collect(sub1_events))
+        t2 = pytest.importorskip("asyncio").create_task(collect(sub2_events))
+        await pytest.importorskip("asyncio").sleep(0.05)
+
+        manager.publish(record.task_id, "round_output", {"round": 2})
+        manager.set_completed(record.task_id, latest_message="done")
+
+        await pytest.importorskip("asyncio").gather(t1, t2)
+
+        assert sub1_events == [
+            "task_created",
+            "task_started",
+            "round_output",
+            "round_output",
+            "task_completed",
+        ]
+        assert sub2_events == sub1_events
+
+        # Late subscriber connecting after completion replays full history without duplicates
+        late_events = []
+        async for evt in manager.stream_events(record.task_id):
+            late_events.append(evt.event)
+        assert late_events == sub1_events
+
+    @pytest.mark.asyncio
+    async def test_web_task_manager_does_not_overwrite_failed_status_on_stop(self, monkeypatch, tmp_path):
+        import asyncio
+
+        import bughunter.web.task_manager as task_manager_mod
+        from bughunter.web.schemas import TaskCreateRequest
+
+        monkeypatch.setattr(task_manager_mod, "WEB_TASKS_FILE", tmp_path / "tasks.json")
+        monkeypatch.setattr(task_manager_mod, "ensure_dirs", lambda: None)
+
+        manager = task_manager_mod.WebTaskManager()
+        record = manager.create_task(TaskCreateRequest(command="recon", target="https://example.com"))
+        manager.set_failed(record.task_id, "boom")
+        manager.set_stopped(record.task_id)
+        assert manager.get_task(record.task_id).status == "failed"
+
+        async def done_coro():
+            return None
+
+        t = asyncio.create_task(done_coro())
+        await t
+        manager.bind_runtime_task(record.task_id, t)
+        assert await manager.stop_task(record.task_id) is False
+        assert manager.get_task(record.task_id).status == "failed"
+
+    @pytest.mark.asyncio
+    async def test_web_task_service_cancelled_persists_target_state_and_prompt_periods(self, monkeypatch):
+        import asyncio
+
+        import bughunter.target_state.store as store_mod
+        import bughunter.web.services.task_service as task_service
+        from bughunter.agent.context import SessionState
+        from bughunter.agent.input_analysis import extract_task_constraints
+        from bughunter.config.schema import BugHunterConfig
+        from bughunter.web.schemas import TaskCreateRequest, TaskOptions
+        from bughunter.web.task_manager import WebTaskManager
+
+        req = TaskCreateRequest(
+            command="run",
+            target="https://example.com",
+            options=TaskOptions(
+                allow_actions=["recon", "scan"],
+                block_actions=["exploit"],
+            ),
+        )
+        prompt = task_service._build_prompt_v2(req)
+        assert "Only allowed actions: recon, scan. Blocked actions: exploit." in prompt
+        parsed = extract_task_constraints(prompt)
+        assert parsed.allowed_actions == ["recon", "scan"]
+        assert "exploit" in parsed.blocked_actions
+
+        config = BugHunterConfig()
+        monkeypatch.setattr(task_service, "load_config", lambda: config)
+        saved_targets = []
+
+        class DummyLifecycle:
+            def __init__(self, config):
+                pass
+
+            def start_enabled_servers(self):
+                return 0
+
+            def stop_all(self):
+                return None
+
+        class DummyAgent:
+            def __init__(self, config, mcp_manager):
+                self.config = config
+                self.mcp_manager = mcp_manager
+                self.context = type("Ctx", (), {"state": SessionState(target="https://example.com")})()
+                self.runtime = type("Runtime", (), {})()
+
+            @property
+            def session_state(self):
+                return self.context.state
+
+        monkeypatch.setattr(task_service, "MCPLifecycleManager", DummyLifecycle)
+        monkeypatch.setattr(task_service, "AgentCore", DummyAgent)
+        monkeypatch.setattr(
+            store_mod,
+            "save_target_state",
+            lambda target, session, **kwargs: saved_targets.append(target),
+        )
+
+        async def cancelling_run(*args, **kwargs):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(task_service, "run_agent_task", cancelling_run)
+
+        manager = WebTaskManager()
+        rec = manager.create_task(TaskCreateRequest(command="recon", target="https://example.com"))
+        with pytest.raises(asyncio.CancelledError):
+            await task_service._run_task(manager, rec.task_id, rec)
+        assert saved_targets == ["https://example.com"]
+        assert manager.get_task(rec.task_id).status == "stopped"
+
+    def test_target_and_constraint_audit_services_tolerate_malformed_json(self, monkeypatch, tmp_path):
+        import json
+
+        import bughunter.web.services.constraint_audit_service as audit_service
+        import bughunter.web.services.target_service as target_service
+
+        t_bad = tmp_path / "bad_json"
+        t_bad.mkdir()
+        (t_bad / "state.json").write_text("{not valid json", encoding="utf-8")
+
+        t_null = tmp_path / "null_fields"
+        t_null.mkdir()
+        (t_null / "state.json").write_text(
+            json.dumps({
+                "target": "https://example.com",
+                "constraint_violation_events": None,
+                "constraint_violations": None,
+                "findings": None,
+            }),
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(target_service, "TARGETS_DIR", tmp_path)
+        monkeypatch.setattr(target_service, "ensure_dirs", lambda: None)
+        monkeypatch.setattr(audit_service, "TARGETS_DIR", tmp_path)
+        monkeypatch.setattr(audit_service, "ensure_dirs", lambda: None)
+
+        targets = target_service.list_targets()
+        assert len(targets) == 1
+        assert targets[0].target == "https://example.com"
+
+        audit = audit_service.get_constraint_audit()
+        assert audit.total_events == 0
+
+    def test_mcp_service_marks_http_transport_executable(self, monkeypatch):
+        import bughunter.web.services.mcp_service as mcp_service
+        from bughunter.config.schema import BugHunterConfig, MCPServerConfig, MCPTransportConfig
+
+        cfg = BugHunterConfig()
+        cfg.mcp.servers = {
+            "remote_http": MCPServerConfig(
+                name="remote_http",
+                enabled=True,
+                priority=1,
+                transport=MCPTransportConfig(type="http", url="https://mcp.example.com"),
+            )
+        }
+
+        class DummyReg:
+            tool_count = 0
+
+            def get_all_servers(self):
+                return {
+                    "remote_http": type(
+                        "State",
+                        (),
+                        {
+                            "execution_mode": "http",
+                            "running": True,
+                            "health_status": "healthy",
+                            "attach_attempted": True,
+                            "attach_succeeded": True,
+                            "error": None,
+                            "last_error_type": None,
+                            "started_at": None,
+                            "call_count": 0,
+                            "success_count": 0,
+                            "failure_count": 0,
+                        },
+                    )()
+                }
+
+            def get_server_tools(self, name):
+                return []
+
+        class DummyMgr:
+            def __init__(self, c):
+                self.registry = DummyReg()
+
+            def start_enabled_servers(self):
+                return 1
+
+            def running_count(self):
+                return 1
+
+            def stop_all(self):
+                return None
+
+        monkeypatch.setattr(mcp_service, "load_config", lambda: cfg)
+        monkeypatch.setattr(mcp_service, "MCPLifecycleManager", DummyMgr)
+
+        view = mcp_service.get_mcp_diagnostics()
+        assert len(view.services) == 1
+        assert view.services[0].can_execute is True
+
+    @pytest.mark.asyncio
+    async def test_swarm_osint_empty_providers_returns_empty_results(self):
+        from bughunter.web.services.swarm_service import run_osint_search
+
+        res = await run_osint_search("example.com", providers=[])
+        assert res == {"target": "example.com", "results": {}}

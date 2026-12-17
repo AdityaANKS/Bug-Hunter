@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from jinja2 import Template
+from jinja2 import Environment, Template
 
 from bughunter.agent.context import SessionState, VulnerabilityFinding
 
@@ -263,7 +263,13 @@ def generate_report(
         llm_attack_summary = _generate_attack_summary_from_session(session)
         if llm_attack_summary:
             print("[*] LLM attack summary generated for report section 4")
-    filtered_summary = ReportContentFilter.filter(llm_attack_summary) if llm_attack_summary else ""
+    from bughunter.report.filter import humanize_prose
+
+    filtered_summary = (
+        humanize_prose(ReportContentFilter.filter(llm_attack_summary))
+        if llm_attack_summary
+        else ""
+    )
 
     context = {
         "target": session.target or "unknown",
@@ -297,6 +303,74 @@ def generate_report(
         "llm_attack_summary": filtered_summary,
     }
 
+    fmt = (report_format or "markdown").strip().lower()
+    if fmt == "sarif":
+        import json
+
+        from bughunter.report.sarif import build_sarif
+
+        sarif_findings = verified_findings or [
+            f for f in all_findings if getattr(f, "verification_status", "") != "rejected"
+        ]
+        sarif_doc = build_sarif(
+            sarif_findings,
+            target=session.target or "",
+            version=__version__,
+        )
+        if not str(output).lower().endswith(".sarif.json") and not str(output).lower().endswith(".sarif"):
+            output = output.with_suffix(".sarif.json")
+        output.write_text(json.dumps(sarif_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return output
+
+    if fmt == "json":
+        import json
+
+        from bughunter.agent.tool_parsers import resolve_cvss
+
+        json_doc = {
+            "target": session.target or "unknown",
+            "started_at": session.started_at,
+            "generated_at": context["generated_at"],
+            "version": __version__,
+            "summary": {
+                "verified_count": len(verified_findings),
+                "rejected_count": len(rejected_findings),
+                "pending_count": len(pending_findings),
+                "manual_review_count": len(manual_review_findings),
+                "severity_counts": severity_counts,
+                "attack_surface": context["attack_surface_summary"],
+            },
+            "coverage": session.get_coverage_summary() if hasattr(session, "get_coverage_summary") else {},
+            "token_usage": dict(getattr(session, "token_usage", {}) or {}),
+            "attack_summary": filtered_summary,
+            "findings": [
+                {
+                    "id": f.finding_id,
+                    "title": f.title,
+                    "severity": f.severity,
+                    "cvss": resolve_cvss(getattr(f, "cvss", None), f.severity),
+                    "cwe": getattr(f, "cwe", None),
+                    "cve": f.cve,
+                    "location": getattr(f, "location", ""),
+                    "vuln_type": f.vuln_type,
+                    "lifecycle_status": f.lifecycle_status,
+                    "verification_status": f.verification_status,
+                    "evidence_level": f.evidence_level,
+                    "description": f.description,
+                    "evidence": f.evidence,
+                    "remediation": f.remediation,
+                    "poc_script": f.poc_script,
+                    "verified_at": f.verified_at,
+                }
+                for f in verified_findings
+            ],
+            "recon_data": session.recon_data,
+        }
+        if output.suffix.lower() != ".json":
+            output = output.with_suffix(".json")
+        output.write_text(json.dumps(json_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return output
+
     template = Template(REPORT_TEMPLATE)
     report_content = template.render(**context)
     if verified_findings:
@@ -307,10 +381,57 @@ def generate_report(
     if target_state_context:
         report_content += "\n\n" + _render_target_state_context(target_state_context)
 
-    if report_format.lower() == "html":
-        html_content = Template(
-            """<!doctype html><html><head><meta charset="utf-8"><title>Bug Hunter Report</title></head><body><pre>{{ content }}</pre></body></html>"""
-        ).render(content=report_content)
+    if fmt == "html":
+        html_env = Environment(autoescape=True)
+        html_content = html_env.from_string(
+            """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>BugHunter Security Report — {{ target }}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f1419; color: #e6edf3; margin: 0; padding: 32px 20px; line-height: 1.6; }
+  .wrap { max-width: 980px; margin: 0 auto; background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 28px 32px; box-shadow: 0 12px 36px rgba(0,0,0,0.35); }
+  .header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid #30363d; padding-bottom: 14px; margin-bottom: 18px; }
+  .brand { font-weight: 700; font-size: 20px; color: #58a6ff; }
+  .meta { font-size: 13px; color: #8b949e; }
+  .badges { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #21262d; border: 1px solid #30363d; }
+  .crit { color: #ff7b72; border-color: #f8514966; }
+  .high { color: #ffa657; border-color: #db6d2866; }
+  .med { color: #d29922; border-color: #bb800966; }
+  .low { color: #79c0ff; border-color: #388bfd66; }
+  pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 18px; margin: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <span class="brand">BugHunter Assessment Report</span>
+    <span class="meta">{{ target }} &middot; {{ generated_at }}</span>
+  </div>
+  <div class="badges">
+    <span class="badge crit">Critical: {{ critical_count }}</span>
+    <span class="badge high">High: {{ high_count }}</span>
+    <span class="badge med">Medium: {{ medium_count }}</span>
+    <span class="badge low">Low/Info: {{ low_count }}</span>
+    <span class="badge">Verified: {{ verified_count }}</span>
+  </div>
+  <pre>{{ content }}</pre>
+</div>
+</body>
+</html>"""
+        ).render(
+            content=report_content,
+            target=context["target"],
+            generated_at=context["generated_at"],
+            critical_count=context["critical_count"],
+            high_count=context["high_count"],
+            medium_count=context["medium_count"],
+            low_count=context["low_count"],
+            verified_count=context["verified_count"],
+        )
         output = output.with_suffix(".html") if output.suffix.lower() != ".html" else output
         output.write_text(html_content, encoding="utf-8")
     else:
@@ -504,7 +625,7 @@ def _generate_attack_summary_from_session(session: SessionState) -> str:
         from bughunter.config.settings import load_config, make_openai_client
 
         config = load_config()
-        if not config.llm.api_key:
+        if not (config.llm.api_key or "").strip() or not (config.llm.base_url or "").strip():
             return ""
 
         client = make_openai_client(

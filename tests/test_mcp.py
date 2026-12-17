@@ -684,3 +684,141 @@ class TestStructuredToolResults:
         assert skipped == []
         assert len(results) == 1
         assert results[0]["structured_content"] == {"url": "https://example.com", "status": "ok"}
+
+
+class TestM1McpSecurityAndMemory:
+    def test_router_preserves_screenshot_and_adds_chrome_aliases(self):
+        from bughunter.mcp.router import MCPRouter
+
+        router = MCPRouter()
+        tools = {r["tool"] for r in router.route("take a screenshot")}
+        assert "screenshot" in tools
+        assert "chrome_screenshot" in tools
+
+    @pytest.mark.asyncio
+    async def test_fetch_ssrf_blocks_loopback_private_and_metadata(self, monkeypatch):
+        import socket
+
+        from bughunter.config.schema import BUILTIN_MCP_SERVERS, BugHunterConfig, MCPServerConfig
+        from bughunter.mcp.lifecycle import MCPLifecycleManager
+
+        monkeypatch.delenv("BUGHUNTER_ALLOW_PRIVATE_FETCH", raising=False)
+        manager = MCPLifecycleManager(BugHunterConfig())
+        manager.registry.register_server("fetch")
+        manager._start_server("fetch", MCPServerConfig(**BUILTIN_MCP_SERVERS["fetch"]))
+
+        blocked_urls = [
+            "http://127.0.0.1/",
+            "http://localhost/admin",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://0.0.0.0/",
+            "file:///etc/passwd",
+        ]
+        for url in blocked_urls:
+            res = await manager.call_tool("fetch", {"url": url})
+            assert res["ok"] is False, f"{url} should be blocked"
+            assert res["error_type"] == "ssrf_blocked"
+
+        # DNS resolution to private IP must also be blocked
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))],
+        )
+        res_dns = await manager.call_tool("fetch", {"url": "https://rebind.example.com/"})
+        assert res_dns["ok"] is False
+        assert res_dns["error_type"] == "ssrf_blocked"
+
+    @pytest.mark.asyncio
+    async def test_fetch_ssrf_offline_gaierror_and_explicit_opt_in(self, monkeypatch):
+        import socket
+
+        from bughunter.agent.context import TaskConstraints
+        from bughunter.config.schema import BUILTIN_MCP_SERVERS, BugHunterConfig, MCPServerConfig
+        from bughunter.mcp.lifecycle import MCPLifecycleManager
+
+        monkeypatch.delenv("BUGHUNTER_ALLOW_PRIVATE_FETCH", raising=False)
+        manager = MCPLifecycleManager(BugHunterConfig())
+        manager.registry.register_server("fetch")
+        manager._start_server("fetch", MCPServerConfig(**BUILTIN_MCP_SERVERS["fetch"]))
+
+        def raise_gaierror(host, port):
+            raise socket.gaierror("offline")
+
+        monkeypatch.setattr(socket, "getaddrinfo", raise_gaierror)
+        monkeypatch.setattr(manager, "_call_fetch", AsyncMock(return_value=(True, "Status: 200")))
+
+        res_ext = await manager.call_tool("fetch", {"url": "http://example.com/"})
+        assert res_ext["ok"] is True
+
+        # Explicit task_constraints.allowed_hosts opts in
+        manager.set_task_constraints(TaskConstraints(allowed_hosts=["127.0.0.1"]))
+        res_allowed = await manager.call_tool("fetch", {"url": "http://127.0.0.1:8080/"})
+        assert res_allowed["ok"] is True
+
+        # Explicit env var opts in
+        manager.set_task_constraints(None)
+        monkeypatch.setenv("BUGHUNTER_ALLOW_PRIVATE_FETCH", "1")
+        res_env = await manager.call_tool("fetch", {"url": "http://127.0.0.1/"})
+        assert res_env["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_fetch_network_error_returns_ok_false(self, monkeypatch):
+        import httpx
+
+        from bughunter.config.schema import BUILTIN_MCP_SERVERS, BugHunterConfig, MCPServerConfig
+        from bughunter.mcp.lifecycle import MCPLifecycleManager
+
+        manager = MCPLifecycleManager(BugHunterConfig())
+        manager.registry.register_server("fetch")
+        manager._start_server("fetch", MCPServerConfig(**BUILTIN_MCP_SERVERS["fetch"]))
+
+        class FailingClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def request(self, **kwargs):
+                raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(httpx, "AsyncClient", FailingClient)
+        monkeypatch.setattr(manager, "_validate_fetch_ssrf", lambda url: None)
+
+        res = await manager.call_tool("fetch", {"url": "https://example.com/"})
+        assert res["ok"] is False
+        assert res["error_type"] == "fetch_error"
+
+    @pytest.mark.asyncio
+    async def test_memory_search_and_delete_tools(self, monkeypatch, tmp_path):
+        import bughunter.agent.memory as mem_mod
+        from bughunter.config.schema import BUILTIN_MCP_SERVERS, BugHunterConfig, MCPServerConfig
+        from bughunter.mcp.lifecycle import MCPLifecycleManager
+
+        monkeypatch.setattr(mem_mod, "KB_DIR", tmp_path)
+
+        manager = MCPLifecycleManager(BugHunterConfig())
+        manager.registry.register_server("memory")
+        manager._start_server("memory", MCPServerConfig(**BUILTIN_MCP_SERVERS["memory"]))
+
+        tools = manager.list_available_tools()
+        assert "search" in tools
+        assert "delete" in tools
+
+        await manager.call_tool("save", {"key": "sqli_note", "value": "Found SQLi in /login"})
+        search_res = await manager.call_tool("search", {"query": "SQLi"})
+        assert search_res["ok"] is True
+        assert "sqli_note" in search_res["content"]
+
+        del_res = await manager.call_tool("delete", {"key": "sqli_note"})
+        assert del_res["ok"] is True
+        ret_res = await manager.call_tool("retrieve", {"key": "sqli_note"})
+        assert "not found" in ret_res["content"]

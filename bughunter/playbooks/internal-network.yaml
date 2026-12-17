@@ -1,0 +1,19 @@
+name: internal-network
+version: '1.0.0'
+description: Internal enterprise network and Active Directory security assessment.
+target_type: cidr
+phases:
+  - name: internal_enumeration
+    description: Enumerate SMB shares, Active Directory domain controllers, and RPC endpoints.
+    agents: [recon]
+    tools: [crackmapexec, bloodhound]
+    timeout_seconds: 900
+  - name: privilege_escalation_paths
+    description: Map Kerberoasting, AS-REP roasting, and delegation vulnerabilities.
+    agents: [classifier, exploit]
+    tools: [crackmapexec]
+    timeout_seconds: 1200
+  - name: internal_report
+    description: Deliver Active Directory graph analysis and lateral movement summary.
+    agents: [report]
+    timeout_seconds: 300

@@ -22,7 +22,7 @@ PROOF_PATTERNS: list[str] = [
 ]
 
 NATURAL_LANG_PATTERNS: list[tuple[str, str, str]] = [
-    (r"SQLinjection|SQLi|injectionVulnerability", "High", "SQLinjection"),
+    (r"SQL\s*injection|SQLi|injectionVulnerability", "High", "SQL injection"),
     (r"RCE|remoteCode execution|command injection|command execution", "Critical", "remoteCode execution"),
     (r"Unauthorized|Not certified|No certification required|Authentication bypass|Certification.*bypass", "High", "Authentication bypass"),
     (r"SSRF|Server request forgery", "High", "SSRF"),
@@ -40,7 +40,7 @@ ELEVATION_KEYWORDS: list[tuple[str, str, str]] = [
     (r"Give way|sensitiveInfo|data breach|personalInfo|\d+piece of data", "High", "data breach"),
     (r"Unauthorized|Not certified|Authentication bypass|No certification required", "High", "Unauthorized access"),
     (r"RCE|command execution|remote code", "Critical", "remoteCode execution"),
-    (r"SQLinjection|SQLi|injection", "High", "injectionVulnerability"),
+    (r"SQL\s*injection|SQLi|injection", "High", "injectionVulnerability"),
     (r"CVE-\d{4}-\d{4,}", "High", "knownCVEVulnerability"),
     (r"weak password|default password|Violence", "High", "weak password/Brute force cracking"),
     (r"XSS|cross-site scripting", "Medium", "XSS"),
@@ -172,6 +172,33 @@ class FindingParser:
             )
             existing_titles.add(canonical_title)
 
+        clean_response = strip_think_tags(response)
+        confirmed_markers = [
+            r"alreadyConfirm[:: ]\s*(.+?)(?:\n|$)",
+            r"Confirm[:: ]\s*(.+?)(?:\n|$)",
+            r"Verification Successful[:: ]\s*(.+?)(?:\n|$)",
+            r"\[✅\]\s*(.+?)(?:\n|$)",
+            r"Confirm.*exist",
+            r"Vulnerability.*alreadyConfirm",
+            r"already.*verify.*Success",
+            r"payload.*difference[:: ]*\s*\d+",
+            r"difference[:: ]*\s*\d+.*Success",
+            r"SLEEP\([^)]+\).*time consuming",
+            r"Successextract[:: ]*\s*\S+",
+            r"Extract to[:: ]*\s*\S+",
+            r"command executionSuccess",
+            r"Can be extracted to[:: ]*\s*\S+",
+            r"Boolean.*Success|Boolean.*efficient",
+            r"Report an error.*Success|Report an error.*efficient",
+            r"UNION.*Success|UNION.*efficient",
+            r"VulnerabilityConfirm",
+        ]
+        for pattern in confirmed_markers:
+            for match in re.findall(pattern, clean_response, re.IGNORECASE):
+                fact = match.strip()[:200]
+                if fact and hasattr(self.context.state, "add_confirmed_fact"):
+                    self.context.state.add_confirmed_fact(fact)
+
         confirmed_facts = getattr(self.context.state, "confirmed_facts", [])
         for fact in confirmed_facts:
             for pattern, severity, vuln_type in ELEVATION_KEYWORDS:
@@ -216,7 +243,6 @@ class FindingParser:
                         existing_titles.add(title)
                     break
 
-        clean_response = strip_think_tags(response)
         discovery_markers = [
             r"\[\+\]\s*(.+?)(?:\n|$)",
             r"Finding[:: ]\s*(.+?)(?:\n|$)",
@@ -229,32 +255,6 @@ class FindingParser:
                 note = match.strip()[:200]
                 if note and note not in self.context.state.notes:
                     self.context.state.add_note(note)
-
-        confirmed_markers = [
-            r"alreadyConfirm[:: ]\s*(.+?)(?:\n|$)",
-            r"Confirm[:: ]\s*(.+?)(?:\n|$)",
-            r"Verification Successful[:: ]\s*(.+?)(?:\n|$)",
-            r"\[✅\]\s*(.+?)(?:\n|$)",
-            r"Confirm.*exist",
-            r"Vulnerability.*alreadyConfirm",
-            r"already.*verify.*Success",
-            r"payload.*difference[:: ]*\s*\d+",
-            r"difference[:: ]*\s*\d+.*Success",
-            r"SLEEP\([^)]+\).*time consuming",
-            r"Successextract[:: ]*\s*\S+",
-            r"Extract to[:: ]*\s*\S+",
-            r"command executionSuccess",
-            r"Can be extracted to[:: ]*\s*\S+",
-            r"Boolean.*Success|Boolean.*efficient",
-            r"Report an error.*Success|Report an error.*efficient",
-            r"UNION.*Success|UNION.*efficient",
-            r"VulnerabilityConfirm",
-        ]
-        for pattern in confirmed_markers:
-            for match in re.findall(pattern, response, re.IGNORECASE):
-                fact = match.strip()[:200]
-                if fact and hasattr(self.context.state, "add_confirmed_fact"):
-                    self.context.state.add_confirmed_fact(fact)
 
         assumption_markers = [
             r"hypothesis[:: ]\s*(.+?)(?:\n|$)",

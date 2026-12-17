@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { TaskCommand, TaskEvent, TaskOptions, TaskRecord, TaskSummary } from "../types/api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { SectionCard } from "../components/SectionCard";
+import { useSandboxSessionsQuery } from "../hooks/queries";
 import { useT, type TFunction } from "../i18n";
 import { loadUiPreferences, subscribeUiPreferences } from "../utils/preferences";
 import {
@@ -122,6 +123,8 @@ function uniqueActions(actions: Array<string | undefined>): string[] {
 
 export function HomePage({ selectedTarget, activeTask, latestEvent, taskEvents, onCreateTask, onOpenRisk, onOpenReports, onOpenBoundary }: HomePageProps) {
   const { t } = useT();
+  const sandboxQuery = useSandboxSessionsQuery();
+  const sandboxRunning = (sandboxQuery.data ?? []).some((s) => s.status === "running");
   const preferences = loadUiPreferences();
   const MODES = useMemo(() => buildModes(t), [t]);
   const ACTION_OPTIONS = useMemo(() => buildActionOptions(t), [t]);
@@ -293,7 +296,12 @@ export function HomePage({ selectedTarget, activeTask, latestEvent, taskEvents, 
           <div className="goby-task-title">
             <span className="goby-task-icon">▣</span>
             <strong>{t("home.new_scan_task")}</strong>
-            <span className="sandbox-indicator sandbox-online" title={t("home.sandbox_ready")}>⬤ {t("home.sandbox_ready")}</span>
+            <span
+              className={`sandbox-indicator ${sandboxRunning ? "sandbox-online" : "sandbox-offline"}`}
+              title={sandboxRunning ? t("home.sandbox_ready") : t("home.sandbox_offline")}
+            >
+              ⬤ {sandboxRunning ? t("home.sandbox_ready") : t("home.sandbox_offline")}
+            </span>
             <button type="button" className="text-btn inline-text-btn" onClick={() => { setTarget(""); setUserPrompt(""); }} aria-label={t("home.clear_target")}>
               ×
             </button>
@@ -344,7 +352,7 @@ export function HomePage({ selectedTarget, activeTask, latestEvent, taskEvents, 
               <textarea value={blockedHost} onChange={(event) => setBlockedHost(event.target.value)} placeholder="192.0.2.10" />
             </label>
             <label className="field">
-              <span>{t("home.port")}</span>
+              <span>{t("home.mode_label")}</span>
               <select value={mode} onChange={(event) => setMode(event.target.value as CheckMode)}>
                 {MODES.map((item) => (
                   <option key={item.key} value={item.key}>
@@ -355,7 +363,7 @@ export function HomePage({ selectedTarget, activeTask, latestEvent, taskEvents, 
             </label>
             <label className="field">
               <span>{t("home.custom_ports")}</span>
-              <input value={onlyPort} onChange={(event) => setOnlyPort(event.target.value)} inputMode="numeric" placeholder="21,22,80,443" />
+              <input value={onlyPort} onChange={(event) => setOnlyPort(event.target.value)} inputMode="numeric" placeholder="443" />
             </label>
           </div>
 
@@ -369,6 +377,8 @@ export function HomePage({ selectedTarget, activeTask, latestEvent, taskEvents, 
               {advancedOpen ? t("home.hide_advanced") : t("home.advanced")}
             </button>
           </div>
+
+          {error && <div className="error-box">{error}</div>}
 
           <button
             type="button"
@@ -446,7 +456,6 @@ export function HomePage({ selectedTarget, activeTask, latestEvent, taskEvents, 
               </div>
             </div>
           </details>
-          {error && <div className="error-box">{error}</div>}
         </SectionCard>
       )}
 

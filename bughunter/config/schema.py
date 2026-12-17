@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+import os
+import re
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+
+# ── Model Tier System (Decepticon-inspired eco/max/test profiles) ───
+
+
+class ModelTier(str, Enum):
+    """Tiered model classification for automatic task routing.
+
+    Inspired by Decepticon's tiered model profiles where different task
+    complexities are routed to appropriately-sized models:
+    - FAST: Quick, cheap models for recon parsing, log summarization,
+            nmap XML extraction, output compression
+    - STANDARD: General-purpose models for vulnerability analysis,
+                exploit development, report generation
+    - DEEP: Heavy reasoning models for complex exploit chains,
+            multi-step attacks, advanced analysis
+    """
+
+    FAST = "fast"
+    STANDARD = "standard"
+    DEEP = "deep"
+
+
+# Patterns used to auto-classify models into tiers based on model name/ID
+_FAST_MODEL_PATTERNS = [
+    "flash", "mini", "lite", "turbo", "instant", "haiku",
+    "bolt", "e4b", "nemotron-3.5-bolt",
+    "deepseek-v3", "deepseek-v4-flash", "yi-lightning",
+    "step-3.5-flash", "sensenova-6.7-flash",
+    "gpt-4.1-mini", "gpt-4o-mini",
+    "gemini-2.5-flash", "gemini-2.0-flash",
+]
+_DEEP_MODEL_PATTERNS = [
+    "thinking", "o1", "o3", "o4", "gpt-5",
+    "claude-opus", "claude-4-opus",
+    "r1", "deepthink",
+    "qwq",
+]
 
 # ── LLM Provider Presets ────────────────────────────────────────────
 
@@ -40,12 +79,12 @@ PROVIDER_PRESETS: dict[LLMProvider, dict[str, str]] = {
     },
     LLMProvider.NVIDIA: {
         "base_url": "https://integrate.api.nvidia.com/v1",
-        "default_model": "z-ai/glm-5.2",
+        "default_model": "moonshotai/kimi-k3.1-pro",
         "label": "NVIDIA (NIM)",
     },
     LLMProvider.OPENROUTER: {
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "z-ai/glm-5.2",
+        "default_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
         "label": "OpenRouter",
     },
     LLMProvider.MINIMAX: {
@@ -141,6 +180,31 @@ class ModelPoolEntry(BaseModel):
     enabled: bool = Field(default=True, description="Whether this model is active in the pool")
     api_key_env: str = Field(default="", description="Env var name that holds the API key")
     base_url: str = Field(default="", description="API base URL for this model")
+    task_tier: str = Field(
+        default="auto",
+        description="Task tier for routing: fast, standard, deep, or auto (auto-detected from model name)",
+    )
+    reasoning_effort: str = Field(
+        default="",
+        description="Optional reasoning effort override for this model (e.g. 'low', 'medium', 'high')",
+    )
+    parallel_tool_calls: bool | None = Field(
+        default=None,
+        description="Optional parallel_tool_calls flag sent when tools are enabled",
+    )
+    extra_body: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional provider-specific extra_body kwargs (e.g. chat_template_kwargs)",
+    )
+
+    def get_task_tier(self) -> "ModelTier":
+        """Return the effective task tier, auto-detecting from model name if needed."""
+        if self.task_tier and self.task_tier != "auto":
+            try:
+                return ModelTier(self.task_tier)
+            except ValueError:
+                pass
+        return auto_detect_model_tier(self.model)
 
 
 class TEEConfig(BaseModel):
@@ -184,14 +248,14 @@ class LLMConfig(BaseModel):
         default="https://integrate.api.nvidia.com/v1",
         description="OpenAI-compatible API base URL (auto-filled by provider)",
     )
-    model: str = Field(default="z-ai/glm-5.2", description="Model name to use (auto-filled by provider)")
+    model: str = Field(default="moonshotai/kimi-k3.1-pro", description="Model name to use (auto-filled by provider)")
     max_tokens: int = Field(default=4096, description="Max tokens per response")
     max_context_tokens: int = Field(
         default=128000, description="Max context window tokens before sliding-window truncation"
     )
     temperature: float = Field(default=0.1, description="Sampling temperature")
     reasoning_effort: str = Field(
-        default="high", description="Reasoning effort level (OpenAI o-series only)"
+        default="low", description="Reasoning effort level (OpenAI o-series / Kimi K3.1+)"
     )
     fallback_providers: list[FallbackProviderConfig] = Field(
         default_factory=list,
@@ -205,6 +269,7 @@ class LLMConfig(BaseModel):
         default_factory=TEEConfig,
         description="Trusted Execution Environment & Privacy configuration",
     )
+    _env_auto_pool_snapshot: list[dict[str, Any]] | None = PrivateAttr(default=None)
 
 
 class MCPTransportConfig(BaseModel):
@@ -309,6 +374,10 @@ class SafetyConfig(BaseModel):
         default=True,
         description="Automatically start Kali Linux sandbox when REPL/TUI launches (requires Docker)",
     )
+    noise_profile: str = Field(
+        default="balanced",
+        description="Per-host rate-limiting profile: off, quiet, balanced, aggressive",
+    )
 
 
 class SessionConfig(BaseModel):
@@ -412,6 +481,43 @@ class SessionConfig(BaseModel):
         default=10,
         description="Max tool-calling rounds per sub-agent intent",
     )
+    enable_parallel_recon: bool = Field(
+        default=False,
+        description="Automatically dispatch parallel specialist sub-agents during recon phase",
+    )
+    enable_parallel_exploit: bool = Field(
+        default=False,
+        description="Automatically dispatch parallel specialist sub-agents during exploitation phase",
+    )
+    debate_findings: bool = Field(
+        default=False,
+        description="Enable Attacker/Skeptic/Judge debate validation",
+    )
+
+
+_MINI_BOUNDARY_RE = re.compile(r"(?:^|[-_/:])mini(?:$|[-_/:])")
+
+
+def auto_detect_model_tier(model_id: str) -> ModelTier:
+    """Auto-detect the appropriate tier for a model based on its name/ID.
+
+    Uses pattern matching on the model identifier to classify it.
+    DEEP patterns are checked first because models like 'o3-mini' should
+    be classified as DEEP (reasoning model), not FAST.
+    """
+    model_lower = model_id.lower()
+    # Check DEEP first — reasoning models take priority over size suffixes
+    for pattern in _DEEP_MODEL_PATTERNS:
+        if pattern in model_lower:
+            return ModelTier.DEEP
+    for pattern in _FAST_MODEL_PATTERNS:
+        if pattern == "mini":
+            if _MINI_BOUNDARY_RE.search(model_lower):
+                return ModelTier.FAST
+        elif pattern in model_lower:
+            return ModelTier.FAST
+    return ModelTier.STANDARD
+
 
 class BugHunterConfig(BaseModel):
     """Top-level Bug Hunter configuration."""
@@ -426,6 +532,101 @@ class BugHunterConfig(BaseModel):
         env_prefix="BUGHUNTER_",
         env_nested_delimiter="__",
     )
+
+    def get_model_for_tier(self, tier: ModelTier) -> ModelPoolEntry | None:
+        """Find the best available model for the requested tier.
+
+        Auto-detection logic (user chose option A):
+        1. Check model_pool entries for matching task_tier
+        2. If no explicit match, auto-detect tier from model names
+        3. Fall back to primary model if no pool configured
+
+        Returns None if no model is available for this tier.
+        """
+        pool = self.llm.model_pool
+        if not pool:
+            if not self.llm.model:
+                return None
+            # No pool — check if primary model matches the requested tier
+            primary_tier = auto_detect_model_tier(self.llm.model)
+            if (
+                primary_tier == tier
+                or tier == ModelTier.STANDARD
+                or (tier == ModelTier.DEEP and primary_tier == ModelTier.STANDARD)
+            ):
+                return ModelPoolEntry(
+                    name=f"Primary ({self.llm.provider})",
+                    provider=self.llm.provider,
+                    model=self.llm.model,
+                    role="primary",
+                    tier=1,
+                    enabled=True,
+                    api_key_env="",
+                    base_url=self.llm.base_url,
+                    task_tier=primary_tier.value
+                    if tier == ModelTier.DEEP and primary_tier != ModelTier.DEEP
+                    else tier.value,
+                )
+            return None
+
+        # Search pool for matching tier
+        candidates = []
+        for entry in pool:
+            if not entry.enabled:
+                continue
+            # Check if API key is available
+            if entry.api_key_env:
+                if not os.environ.get(entry.api_key_env, ""):
+                    continue
+            detected = entry.get_task_tier()
+            if detected == tier:
+                candidates.append(entry)
+
+        if candidates:
+            # Return lowest-tier (highest priority) candidate
+            candidates.sort(key=lambda e: e.tier)
+            return candidates[0]
+
+        # Fallback: if requesting DEEP and no deep model exists, pick highest-priority STANDARD model or primary
+        if tier == ModelTier.DEEP:
+            standard_candidates = [
+                entry
+                for entry in pool
+                if entry.enabled
+                and (not entry.api_key_env or os.environ.get(entry.api_key_env, ""))
+                and entry.get_task_tier() == ModelTier.STANDARD
+            ]
+            if standard_candidates:
+                standard_candidates.sort(key=lambda e: e.tier)
+                return standard_candidates[0]
+            if self.llm.model:
+                return ModelPoolEntry(
+                    name=f"Primary ({self.llm.provider})",
+                    provider=self.llm.provider,
+                    model=self.llm.model,
+                    role="primary",
+                    tier=1,
+                    enabled=True,
+                    api_key_env="",
+                    base_url=self.llm.base_url,
+                    task_tier=ModelTier.STANDARD.value,
+                )
+
+        # Fallback: if requesting FAST but no fast model exists, use primary
+        if tier == ModelTier.FAST:
+            return ModelPoolEntry(
+                name=f"Primary ({self.llm.provider})",
+                provider=self.llm.provider,
+                model=self.llm.model,
+                role="primary",
+                tier=1,
+                enabled=True,
+                api_key_env="",
+                base_url=self.llm.base_url,
+                task_tier=ModelTier.STANDARD.value,
+            )
+
+        return None
 
 
 # ── Built-in MCP server definitions (MVP) ──────────────────────────

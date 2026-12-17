@@ -256,6 +256,22 @@ class TestKnowledgeRetriever:
         assert "Vuln 0" in formatted
         assert "Vuln 9" not in formatted
 
+    def test_chroma_retriever_scopes_db_path_and_delta_indexes(self, tmp_path):
+        import bughunter.kb.retriever as retriever_mod
+        from bughunter.kb.store import KnowledgeStore
+
+        if not retriever_mod.CHROMADB_AVAILABLE:
+            return
+        store = KnowledgeStore(store_dir=tmp_path)
+        store.add_entry("tools", "nmap", {"title": "Nmap", "tags": ["recon"]})
+        cr = retriever_mod._ChromaRetriever(store)
+        assert cr._db_path == tmp_path / "chroma_db"
+        # Add live finding so collection count increases, then add new store entry and rebuild
+        cr.index_live_finding("example.com", "live", "detail")
+        store.add_entry("tools", "sqlmap", {"title": "SQLMap", "tags": ["sqli"]})
+        cr2 = retriever_mod._ChromaRetriever(store)
+        assert "sqlmap_meta" in set(cr2._collection.get(include=[])["ids"])
+
 
 # ── updater.py ───────────────────────────────────────────────────────
 

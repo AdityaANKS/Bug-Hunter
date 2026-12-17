@@ -60,7 +60,7 @@ def _sync_reasoning_constraint(agent: Any, path_name: str, category: FailureCate
     if category_value is None:
         return
     reasoning.add_constraint(
-        description=f"{path_name or 'currentPath'} quilt {category_value.value} block",
+        description=f"{path_name or 'current path'} blocked by {category_value.value}",
         category=category_value,
         severity=ConstraintSeverity.HIGH,
         source="auto_pentest",
@@ -123,6 +123,42 @@ async def auto_pentest(
     # Expose budget on the runtime so tool executors can read it
     agent.runtime.scan_budget = scan_budget
 
+    # ── Parallel Sub-Agent Dispatch (Strix/Decepticon-inspired) ───
+    # On round 1, dispatch parallel recon sub-agents to accelerate
+    # the information gathering phase. Results are merged into the
+    # agent's context as a structured summary.
+    parallel_exploit_done = False
+    sub_mgr = getattr(agent, "sub_agent_manager", None)
+    session_cfg_obj = getattr(getattr(agent, "config", None), "session", None)
+    enable_parallel_recon = getattr(session_cfg_obj, "enable_parallel_recon", False)
+    if enable_parallel_recon and sub_mgr is not None and detected_target and detected_phase == PentestPhase.RECON:
+        try:
+            _log.info("Launching parallel recon sub-agents for %s", detected_target)
+            recon_results = await sub_mgr.run_parallel_recon(
+                target=detected_target,
+                user_input=user_input,
+                stream_sink=stream_sink,
+            )
+            if recon_results:
+                # Merge sub-agent findings into main agent context
+                summary = sub_mgr.format_results_for_agent(recon_results)
+                agent.context.add_assistant_message(
+                    f"[Parallel Recon Complete] {summary}"
+                )
+                # Parse findings from all sub-agents
+                for r in recon_results:
+                    if r.output:
+                        agent._finding_parser.parse(r.output)
+                    for finding in r.findings:
+                        agent.context.state.add_finding(finding)
+                _log.info(
+                    "Parallel recon complete: %d agents, %d total findings",
+                    len(recon_results),
+                    sum(len(r.findings) for r in recon_results),
+                )
+        except Exception as e:
+            _log.warning("Parallel recon failed, falling back to sequential: %s", e)
+
     for round_num in range(1, max_rounds + 1):
         # ── Budget checks ─────────────────────────────────────────
         if scan_budget is not None:
@@ -151,6 +187,16 @@ async def auto_pentest(
         # Inject time budget context into the round prompt
         if scan_budget is not None:
             round_context += scan_budget.to_prompt_context()
+
+        # ── Skill activation feedback ────────────────────────────────
+        if round_num == 1 and stream_sink is not None:
+            try:
+                from bughunter.agent.skill_context import get_last_dispatched_skill
+                skill_name = get_last_dispatched_skill()
+                if skill_name:
+                    stream_sink.on_status(f"🧠 Skill loaded: {skill_name}")
+            except Exception:
+                pass
 
         try:
             response_text = await call_llm_auto(agent, system_prompt, round_context, stream_sink=stream_sink)
@@ -182,7 +228,42 @@ async def auto_pentest(
                     result.should_continue = False
                 else:
                     agent.context.state.advance_phase(new_phase)
+                    agent.runtime.is_recon_phase = new_phase == PentestPhase.RECON
                     result.phase = new_phase.value
+
+                    # ── Parallel exploit dispatch on phase transition ──
+                    enable_parallel_exploit = getattr(session_cfg_obj, "enable_parallel_exploit", False)
+                    if (
+                        enable_parallel_exploit
+                        and not parallel_exploit_done
+                        and sub_mgr is not None
+                        and new_phase == PentestPhase.EXPLOITATION
+                        and agent.context.state.target
+                    ):
+                        try:
+                            findings_text = "\n".join(
+                                f"[{f.severity}] {f.title}: {f.evidence[:200]}"
+                                for f in agent.context.state.findings[-10:]
+                            )
+                            exploit_results = await sub_mgr.run_parallel_exploit(
+                                target=agent.context.state.target,
+                                findings_summary=findings_text or response_text[:2000],
+                                user_input=user_input,
+                                stream_sink=stream_sink,
+                            )
+                            if exploit_results:
+                                summary = sub_mgr.format_results_for_agent(exploit_results)
+                                agent.context.add_assistant_message(
+                                    f"[Parallel Exploit Complete] {summary}"
+                                )
+                                for r in exploit_results:
+                                    if r.output:
+                                        agent._finding_parser.parse(r.output)
+                                    for finding in r.findings:
+                                        agent.context.state.add_finding(finding)
+                                parallel_exploit_done = True
+                        except Exception as e:
+                            _log.warning("Parallel exploit failed: %s", e)
 
             if phase_violation is None:
                 result.should_continue = not agent._is_completion_signal(response_text)

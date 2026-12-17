@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -104,6 +105,39 @@ async def execute_mcp_tool(agent: Any, tool_name: str, args: dict[str, Any]) -> 
         except Exception as e:
             return f"[!] Failed to load reference document: {e}"
 
+    if tool_name == "search_cybersecurity_skills":
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+            query = args.get("query", "").lower()
+            max_results = int(args.get("max_results", 10))
+            index_path = _Path(__file__).parent.parent / "skills" / "cybersecurity-skills" / "index.json"
+            if not index_path.exists():
+                return "[!] Cybersecurity skills index not found. Run: git clone https://github.com/mukul975/Anthropic-Cybersecurity-Skills.git into bughunter/skills/cybersecurity-skills/"
+            index_data = _json.loads(index_path.read_text(encoding="utf-8"))
+            all_skills = index_data if isinstance(index_data, list) else index_data.get("skills", [])
+            # Score by keyword match in name + description
+            scored = []
+            keywords = query.split()
+            for s in all_skills:
+                text = f"{s.get('name', '')} {s.get('description', '')}".lower()
+                score = sum(1 for kw in keywords if kw in text)
+                if score > 0:
+                    scored.append((score, s))
+            scored.sort(key=lambda x: -x[0])
+            results = scored[:max_results]
+            if not results:
+                return f"[*] No cybersecurity skills found matching '{query}'. Try broader keywords."
+            lines = [f"[+] Found {len(scored)} matching skills (showing top {len(results)}):\n"]
+            for i, (score, s) in enumerate(results, 1):
+                desc = s.get('description', '')[:150]
+                lines.append(f"{i}. **{s['name']}** — {desc}")
+                lines.append(f"   → Load with: load_skill_reference(skill_name=\"{s['name']}\", reference_name=\"api-reference.md\")")
+            lines.append("\n[*] To use a skill, the content is auto-loaded when your task matches. Or use load_skill_reference() to load specific references.")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"[!] Failed to search cybersecurity skills: {e}"
+
     if tool_name == "nmap_scan":
         return await execute_nmap(agent, args)
 
@@ -135,6 +169,15 @@ async def execute_mcp_tool(agent: Any, tool_name: str, args: dict[str, Any]) -> 
     if tool_name == "kali_sandbox_execute":
         return await execute_kali_sandbox(agent, args)
 
+    if tool_name == "msf_search":
+        return await execute_msf_search(agent, args)
+
+    if tool_name == "msf_run":
+        return await execute_msf_run(agent, args)
+
+    if tool_name == "code_audit_scan":
+        return await execute_code_audit(agent, args)
+
     # ── 8 new first-class sandbox tools ──────────────────────────────────────
     _SANDBOX_TOOL_NAMES = {
         "nuclei_scan", "sqlmap_scan", "ffuf_fuzz", "xss_scan",
@@ -165,6 +208,40 @@ async def execute_mcp_tool(agent: Any, tool_name: str, args: dict[str, Any]) -> 
         except Exception as e:
             return f"[!] Tool execution error ({tool_name}): {e}"
 
+    # ── Google Lighthouse audit tool ────────────────────────────────────
+    if tool_name == "lighthouse_audit":
+        from bughunter.tools.lighthouse import execute_lighthouse
+        try:
+            return await asyncio.wait_for(
+                execute_lighthouse(agent, args),
+                timeout=150,
+            )
+        except asyncio.TimeoutError:
+            return "[!] lighthouse_audit timed out after 150s."
+        except Exception as e:
+            return f"[!] Lighthouse audit error: {e}"
+
+    # ── Jina AI web research tools ──────────────────────────────────────
+    _JINA_TOOL_NAMES = {"web_read", "web_search", "web_ground"}
+    if tool_name in _JINA_TOOL_NAMES:
+        from bughunter.agent.jina_reader import execute_jina_tool
+
+        if tool_name == "web_read":
+            read_url = str(args.get("url", "") or "").strip()
+            if read_url:
+                constraint_violation = _enforce_target_constraints(agent, read_url)
+                if constraint_violation:
+                    return constraint_violation
+        try:
+            return await asyncio.wait_for(
+                execute_jina_tool(tool_name, args),
+                timeout=45,
+            )
+        except asyncio.TimeoutError:
+            return f"[!] {tool_name} timed out after 45s. The target URL may be slow or unreachable."
+        except Exception as e:
+            return f"[!] Jina tool error ({tool_name}): {e}"
+
     if tool_name in {"space_search", "subdomain_enum", "js_recon", "dir_enum", "unauth_test"}:
         from bughunter.agent import recon_tools
 
@@ -192,11 +269,13 @@ async def execute_mcp_tool(agent: Any, tool_name: str, args: dict[str, Any]) -> 
 
     # ── Guard against hallucinated / unknown tool names ──────────────────
     _ALL_BUILTIN_NAMES = {
-        "python_execute", "load_skill_reference", "nmap_scan", "crypto_decode",
+        "python_execute", "load_skill_reference", "search_cybersecurity_skills",
+        "nmap_scan", "crypto_decode",
         "spawn_subagents", "brute_force_login", "kali_sandbox_execute",
         "nuclei_scan", "sqlmap_scan", "ffuf_fuzz", "xss_scan",
         "crawl_urls", "param_discover", "httpx_probe", "wpscan_scan",
         "space_search", "subdomain_enum", "js_recon", "dir_enum", "unauth_test",
+        "web_read", "web_search", "web_ground", "lighthouse_audit",
     }
     if tool_name not in _ALL_BUILTIN_NAMES and not agent.mcp_manager:
         return (
@@ -269,17 +348,23 @@ def enforce_host_path_constraints(
     agent: Any, *, host: str = "", path: str = "", target: str = ""
 ) -> str | None:
     """Return a user-facing violation when host/path are out of scope."""
+    from bughunter.agent.scope_guard import host_matches_pattern, in_scope, target_host
+
     session = getattr(agent, "session_state", None)
     constraints = getattr(session, "task_constraints", None)
     if constraints is None or constraints.is_empty():
         return None
 
-    if constraints.allowed_hosts and host and host not in constraints.allowed_hosts:
-        allowed = ", ".join(constraints.allowed_hosts)
-        return f"[constraint_violation] Host {host} is outside allowed scope [{allowed}] for target {target or host}."
+    canonical_host = target_host(host) if host else ""
 
-    if host and host in constraints.blocked_hosts:
-        return f"[constraint_violation] Host {host} is blocked by task constraints for target {target or host}."
+    if constraints.allowed_hosts and canonical_host:
+        if not in_scope(canonical_host, constraints.allowed_hosts):
+            allowed = ", ".join(constraints.allowed_hosts)
+            return f"[constraint_violation] Host {host} is outside allowed scope [{allowed}] for target {target or host}."
+
+    if canonical_host and constraints.blocked_hosts:
+        if any(host_matches_pattern(canonical_host, b) for b in constraints.blocked_hosts):
+            return f"[constraint_violation] Host {host} is blocked by task constraints for target {target or host}."
 
     if constraints.allowed_paths and path and path not in constraints.allowed_paths:
         allowed = ", ".join(constraints.allowed_paths)
@@ -340,7 +425,54 @@ def infer_port_from_url(url: str) -> int | None:
     return None
 
 
-def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
+def _enforce_target_constraints(
+    agent: Any,
+    raw_target: str,
+    *,
+    extra_ports: list[int] | None = None,
+) -> str | None:
+    """Enforce host, path, and port constraints for a URL or bare host/target."""
+    target_str = str(raw_target or "").strip()
+    if not target_str:
+        return None
+
+    if "://" in target_str:
+        parsed = urlparse(target_str)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").rstrip("/")
+        port = infer_port_from_url(target_str)
+    else:
+        parsed = urlparse(f"//{target_str}")
+        host = (parsed.hostname or target_str.split("/")[0].split(":")[0]).lower()
+        path = (parsed.path or "").rstrip("/")
+        port = parsed.port
+
+    host_violation = enforce_host_path_constraints(
+        agent, host=host, path=path, target=target_str
+    )
+    if host_violation:
+        return host_violation
+
+    ports: list[int] = []
+    if port is not None:
+        ports.append(port)
+    if extra_ports:
+        for p in extra_ports:
+            if p not in ports:
+                ports.append(p)
+    if ports:
+        port_violation = enforce_port_constraints(agent, ports, target=target_str)
+        if port_violation:
+            return port_violation
+
+    return None
+
+
+def build_openai_tools(
+    mcp_manager: Any,
+    *,
+    include_subagents: bool = True,
+) -> list[dict[str, Any]]:
     """Build OpenAI function calling schema from MCP tools + built-in tools."""
     tools: list[dict[str, Any]] = []
 
@@ -349,17 +481,17 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "load_skill_reference",
-                "description": "Load a named skill reference document to get detailed penetration testing methodology, workflow guides, or command references. Use this tool when the system prompt mentions 'available reference documents'.",
+                "description": "Load a reference doc from built-in or cybersecurity skills (call search_cybersecurity_skills first).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "skill_name": {
                             "type": "string",
-                            "description": "Skill name, e.g. client-reverse, web-security-advanced, ai-mcp-security, intranet-pentest-advanced, pentest-tools, rapid-checklist, crypto-toolkit, ctf-web, ctf-crypto, ctf-misc, osint-recon, secknowledge-skill",
+                            "description": "Skill name (built-in or from search_cybersecurity_skills).",
                         },
                         "reference_name": {
                             "type": "string",
-                            "description": "Reference document filename, e.g. 02-client-api-reverse-and-burp.md, web-injection.md, encoding-cheatsheet.md",
+                            "description": "Reference filename, e.g. api-reference.md, standards.md, workflows.md.",
                         },
                     },
                     "required": ["skill_name", "reference_name"],
@@ -372,24 +504,45 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
+                "name": "search_cybersecurity_skills",
+                "description": "Search the 817 cybersecurity skills library by keyword; follow up with load_skill_reference().",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search keywords (e.g. 'malware pcap', 'active directory', 'sql injection').",
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "description": "Max results (default 10).",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+        }
+    )
+
+    tools.append(
+        {
+            "type": "function",
+            "function": {
                 "name": "python_execute",
                 "description": (
-                    "Execute a Python code snippet. Use for: constructing complex HTTP requests and parsing responses, "
-                    "encoding transformations and data processing, batch-testing different payloads, comparing response differences, "
-                    "performing mathematical calculations, etc. Code runs in a restricted environment with a 30-second timeout. "
-                    "Pre-installed libraries: requests, beautifulsoup4, pycryptodome, base64, json, re, etc. "
-                    "IMPORTANT: Use this tool to construct HTTP requests instead of guessing what the response will be."
+                    "Run Python (30s timeout; requests, bs4, pycryptodome available) for HTTP requests, "
+                    "encoding/decoding, payload testing, and response diffing instead of guessing."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "code": {
                             "type": "string",
-                            "description": "Python code to execute. Supports multiple lines, can import standard library and requests/bs4 etc.",
+                            "description": "Python code to execute.",
                         },
                         "purpose": {
                             "type": "string",
-                            "description": "Brief description of the execution purpose (for audit logging), e.g. 'Construct HTTP request to test weak comparison bypass'",
+                            "description": "Short purpose label for audit logging.",
                         },
                     },
                     "required": ["code"],
@@ -404,33 +557,27 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "function": {
                 "name": "crypto_decode",
                 "description": (
-                    "Encoding/decoding and encryption/decryption tool. Use when encountering base64/hex/URL/HTML/Unicode encoded strings, "
-                    "computing hashes, decrypting AES/DES, or parsing JWT tokens. "
-                    "IMPORTANT: Do NOT guess decoding results — always use this tool to ensure accuracy. "
-                    "Supported operations: base64_encode/decode, base32_encode/decode, base58_encode/decode, "
-                    "hex_encode/decode, url_encode/decode, html_encode/decode, unicode_encode/decode, "
-                    "rot13_encode/decode, caesar_encode/decode, morse_encode/decode, "
-                    "md5_hash, sha1_hash, sha256_hash, sha512_hash, "
-                    "aes_encrypt/decrypt, jwt_decode/encode, auto_decode"
+                    "Encode/decode/hash/decrypt (base64/32/58, hex, url, html, unicode, rot13, caesar, morse, "
+                    "md5/sha1/256/512, aes_encrypt/decrypt, jwt_decode/encode, auto_decode)."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "operation": {"type": "string", "description": "Operation name (e.g. base64_decode, md5_hash, aes_decrypt)"},
+                        "operation": {"type": "string", "description": "Operation name (e.g. base64_decode, md5_hash, aes_decrypt)."},
                         "input": {
                             "type": "string",
-                            "description": "Input string to encode/decode/hash/encrypt",
+                            "description": "Input string to process.",
                         },
                         "key": {
                             "type": "string",
-                            "description": "Encryption/decryption key (required for AES/DES, 16/24/32 bytes)",
+                            "description": "AES/DES key (16/24/32 bytes).",
                         },
-                        "iv": {"type": "string", "description": "AES initialization vector (16 bytes, optional)"},
+                        "iv": {"type": "string", "description": "AES IV (16 bytes, optional)."},
                         "shift": {
                             "type": "integer",
-                            "description": "Caesar cipher shift offset (default 3; if not provided during decoding, brute-forces all shifts)",
+                            "description": "Caesar shift (default 3; brute-forces if omitted).",
                         },
-                        "secret": {"type": "string", "description": "JWT signing secret key"},
+                        "secret": {"type": "string", "description": "JWT signing secret."},
                     },
                     "required": ["operation", "input"],
                 },
@@ -443,16 +590,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "nmap_scan",
-                "description": (
-                    "Nmap network port scanning tool. Use during reconnaissance to discover open ports, service versions, and OS fingerprints.\n"
-                    "Usage examples:\n"
-                    "  Common ports: scan_type=top_ports, target=1.2.3.4\n"
-                    "  SYN scan: scan_type=syn, target=1.2.3.4 (requires root)\n"
-                    "  Service detection: scan_type=service, target=1.2.3.4\n"
-                    "  Vulnerability scan: scan_type=vuln, target=1.2.3.4\n"
-                    "  Full scan: scan_type=full, target=1.2.3.4\n"
-                    "Prefer nmap_scan over python_execute for socket scanning — nmap is more professional and accurate."
-                ),
+                "description": "Nmap port, service version, OS, and vuln scanner (prefer over manual socket probing).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -703,17 +841,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "nuclei_scan",
-                "description": (
-                    "Nuclei vulnerability scanner — the single most impactful automated scanning tool for bug bounty. "
-                    "Scans targets using community-maintained YAML templates covering: known CVEs, exposed panels, "
-                    "misconfigurations, default credentials, info leaks, takeovers, and more. "
-                    "Prefer this over manual testing when checking for known vulnerabilities.\n"
-                    "Examples:\n"
-                    "  Scan for critical CVEs: target=https://example.com, templates=cves, severity=critical\n"
-                    "  Scan exposed panels: target=https://example.com, templates=exposed-panels\n"
-                    "  Full default scan: target=https://example.com\n"
-                    "  Scan with specific template: templates=http/cves/2021/CVE-2021-44228"
-                ),
+                "description": "Nuclei template vulnerability scanner for CVEs, misconfigs, exposed panels, and default logins.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -749,16 +877,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "sqlmap_scan",
-                "description": (
-                    "SQLMap — automated SQL injection detection and exploitation tool. "
-                    "Detects and exploits SQL injection flaws across all major DBMS types. "
-                    "Use when you suspect a parameter is vulnerable to SQL injection.\n"
-                    "Examples:\n"
-                    "  GET parameter: url=http://example.com/page?id=1\n"
-                    "  POST data: url=http://example.com/login, data=user=admin&pass=test\n"
-                    "  With cookie: url=http://example.com/api, cookie=session=abc123\n"
-                    "  Specific param: url=http://example.com/page?id=1&name=test, param=id"
-                ),
+                "description": "SQLMap automated SQL injection detection and exploitation scanner.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -810,15 +929,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "ffuf_fuzz",
-                "description": (
-                    "Ffuf — fast web fuzzer for directory/file discovery, parameter brute-forcing, and vhost enumeration. "
-                    "More powerful than the built-in dir_enum. Place the keyword FUZZ in the URL/headers/data where you want substitution.\n"
-                    "Examples:\n"
-                    "  Directory discovery: url=https://example.com/FUZZ, wordlist=common\n"
-                    "  Parameter fuzzing: url=https://example.com/api?FUZZ=test\n"
-                    "  Vhost discovery: url=https://example.com, wordlist=subdomains (with Host header)\n"
-                    "  POST data: url=https://example.com/login, method=POST, data=user=admin&pass=FUZZ"
-                ),
+                "description": "Ffuf fast web fuzzer for directories, parameters, and vhosts using the FUZZ placeholder.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -870,16 +981,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "xss_scan",
-                "description": (
-                    "Dalfox — advanced XSS (Cross-Site Scripting) scanner and parameter analyzer. "
-                    "Detects reflected, stored, and blind XSS vulnerabilities with DOM-based analysis. "
-                    "Use when you have a URL with user-controllable parameters to test for XSS.\n"
-                    "Examples:\n"
-                    "  URL with params: url=https://example.com/search?q=test\n"
-                    "  Specific param: url=https://example.com/page, param=name\n"
-                    "  Blind XSS: url=https://example.com/contact, blind_url=https://your.xss.ht\n"
-                    "  With auth: url=https://example.com/profile?bio=test, cookie=session=abc123"
-                ),
+                "description": "Dalfox XSS scanner for reflected, stored, and blind XSS with DOM parameter analysis.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -919,15 +1021,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "crawl_urls",
-                "description": (
-                    "URL and endpoint collection combining Katana (active crawler) and Gau (passive archive fetcher). "
-                    "Discovers all reachable URLs, JS files, API endpoints, and form actions from a target domain. "
-                    "Essential first step before fuzzing, parameter testing, or vulnerability scanning — feeds discovered URLs to other tools.\n"
-                    "Examples:\n"
-                    "  Active crawl: target=https://example.com\n"
-                    "  With Wayback/archive URLs: target=example.com, include_wayback=true\n"
-                    "  Deep crawl with JS parsing: target=https://example.com, depth=5, js_crawl=true"
-                ),
+                "description": "Collect reachable URLs, JS files, and form actions using Katana (active) and Gau (archive).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -963,15 +1057,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "param_discover",
-                "description": (
-                    "Hidden parameter discovery using Arjun. Finds undocumented GET/POST/JSON parameters "
-                    "that the web application accepts but doesn't advertise. Hidden parameters are often "
-                    "less protected and may lead to IDOR, privilege escalation, debug modes, or injection points.\n"
-                    "Examples:\n"
-                    "  GET params: url=https://example.com/api/user\n"
-                    "  POST params: url=https://example.com/api/user, method=POST\n"
-                    "  JSON body: url=https://example.com/api/user, method=JSON"
-                ),
+                "description": "Discover hidden GET/POST/JSON/XML parameters using Arjun.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1007,16 +1093,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "httpx_probe",
-                "description": (
-                    "Httpx — fast HTTP probing tool for live host detection and technology fingerprinting. "
-                    "Takes a list of hosts/IPs/URLs and probes them to identify live web services, "
-                    "extracting status codes, page titles, content lengths, tech stack, and more. "
-                    "Essential for filtering subdomain lists down to live targets.\n"
-                    "Examples:\n"
-                    "  Probe subdomains: targets=['sub1.example.com','sub2.example.com']\n"
-                    "  With tech detect: targets=['https://example.com'], tech_detect=true\n"
-                    "  Custom ports: targets=['example.com'], ports='80,443,8080,8443'"
-                ),
+                "description": "Httpx fast HTTP probe for live hosts, status codes, titles, and tech detection.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1061,16 +1138,7 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "wpscan_scan",
-                "description": (
-                    "WPScan — WordPress security scanner. Detects vulnerable plugins, themes, and WordPress core versions, "
-                    "enumerates users, finds exposed files, and checks for known CVEs. "
-                    "Use when the target runs WordPress (detected via whatweb, Wappalyzer, or wp-content paths).\n"
-                    "Examples:\n"
-                    "  Basic scan: url=https://wordpress-site.com\n"
-                    "  Enumerate users: url=https://wordpress-site.com, enumerate=u\n"
-                    "  Enumerate plugins: url=https://wordpress-site.com, enumerate=ap\n"
-                    "  Full enum: url=https://wordpress-site.com, enumerate=u,ap,at,tt,cb,dbe"
-                ),
+                "description": "WPScan WordPress scanner for vulnerable core, plugins, themes, users, and exposed files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1099,25 +1167,9 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
             "function": {
                 "name": "kali_sandbox_execute",
                 "description": (
-                    "Execute a bash command inside a dedicated Kali Linux sandbox container with 100+ pre-installed security tools. "
-                    "Use this for ANY security tool not exposed as a dedicated agent tool above.\n"
-                    "TOOL CATALOG (by category):\n"
-                    "  [Recon] amass, subfinder, assetfinder, theharvester, recon-ng, spiderfoot, dnsenum, dnsrecon, fierce, sublist3r, massdns, whois, enum4linux, gospider, httprobe\n"
-                    "  [Web Scan] nikto, whatweb, wafw00f, wapiti, commix, xsser\n"
-                    "  [Fuzzing] gobuster, feroxbuster, dirb, wfuzz\n"
-                    "  [Network] masscan, netcat, tcpdump, tshark, arp-scan, hping3, traceroute\n"
-                    "  [Brute Force] hydra, medusa, ncrack, cewl, crunch, hash-identifier\n"
-                    "  [Cracking] john, hashcat\n"
-                    "  [Exploit] metasploit (msfconsole), exploitdb (searchsploit)\n"
-                    "  [SSL/TLS] sslscan, sslyze, testssl.sh\n"
-                    "  [Proxy] mitmproxy\n"
-                    "  [Reverse Eng] apktool, dex2jar, jadx, radare2, binwalk\n"
-                    "  [Post-Exploit] socat, proxychains4, chisel, responder, impacket-scripts, evil-winrm, netexec, smbclient, smbmap\n"
-                    "  [Go Tools] katana, gau, dalfox, waybackurls, qsreplace, unfurl, anew, gf, hakrawler, kxss, airixss, cariddi, gowitness, cf-check\n"
-                    "  [Python] paramspider, uro, SecretFinder (/opt/SecretFinder), LinkFinder (/opt/LinkFinder)\n"
-                    "  [Wordlists] SecLists (/usr/share/seclists/), Kali wordlists (/usr/share/wordlists/)\n"
-                    "  [VPN] openvpn (NET_ADMIN capability)\n"
-                    "The sandbox runs as user 'agentuser'. Some tools may require sudo."
+                    "Run a bash command in the Kali Linux sandbox (80+ tools: nikto, whatweb, wafw00f, gobuster, "
+                    "feroxbuster, masscan, hydra, john, hashcat, msfconsole, searchsploit, sslscan, katana, gau, "
+                    "dalfox, arjun, SecLists in /usr/share/seclists/). Runs as 'agentuser'; prefer dedicated tools above first."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1137,47 +1189,153 @@ def build_openai_tools(mcp_manager: Any) -> list[dict[str, Any]]:
         }
     )
 
-    # Sub-agent spawning tool
+    # Sub-agent spawning tool (top-level agent only — prevents recursive sub-agent storms)
+    if include_subagents:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "spawn_subagents",
+                    "description": "Spawn parallel AI sub-agents (full tool access) for independent tasks (ports, subdomains, fuzzing).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tasks": {
+                                "type": "array",
+                                "description": "List of independent tasks to assign to sub-agents",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "task": {
+                                            "type": "string",
+                                            "description": "Clear, specific task description for the sub-agent. Include the target, what to test, and expected outcomes.",
+                                        },
+                                        "model_hint": {
+                                            "type": "string",
+                                            "description": "Optional: preferred AI model name/provider hint (e.g. 'deepseek', 'qwen'). If empty, auto-assigned from pool.",
+                                        },
+                                    },
+                                    "required": ["task"],
+                                },
+                            },
+                        },
+                        "required": ["tasks"],
+                    },
+                },
+            }
+        )
+
+    # ── Google Lighthouse audit tool ────────────────────────────────────
     tools.append(
         {
             "type": "function",
             "function": {
-                "name": "spawn_subagents",
-                "description": (
-                    "Spawn one or more AI sub-agents to execute tasks in parallel using different AI models. "
-                    "Each sub-agent has FULL access to all tools (Kali sandbox, fetch, python_execute, nmap, recon tools, etc). "
-                    "Use this to parallelize INDEPENDENT tasks like: scanning different ports, testing different vulnerability types, "
-                    "running recon on different subdomains, or probing different attack vectors simultaneously. "
-                    "Each sub-agent runs autonomously with its own AI model and returns findings/facts when done. "
-                    "DO NOT use for sequential dependent tasks where step 2 needs step 1's output."
-                ),
+                "name": "lighthouse_audit",
+                "description": "Google Lighthouse web audit for vulnerable JS libraries, CSP, HTTPS/mixed-content, password security, and performance.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tasks": {
+                        "url": {
+                            "type": "string",
+                            "description": "Target website URL to audit (e.g. 'https://example.com' or 'http://target.local:8080')",
+                        },
+                        "preset": {
+                            "type": "string",
+                            "enum": ["desktop", "mobile"],
+                            "description": "Device emulation preset: 'desktop' (default) or 'mobile'",
+                        },
+                        "categories": {
                             "type": "array",
-                            "description": "List of independent tasks to assign to sub-agents",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "task": {
-                                        "type": "string",
-                                        "description": "Clear, specific task description for the sub-agent. Include the target, what to test, and expected outcomes.",
-                                    },
-                                    "model_hint": {
-                                        "type": "string",
-                                        "description": "Optional: preferred AI model name/provider hint (e.g. 'deepseek', 'qwen'). If empty, auto-assigned from pool.",
-                                    },
-                                },
-                                "required": ["task"],
-                            },
+                            "items": {"type": "string"},
+                            "description": "Specific audit categories to run: ['performance', 'accessibility', 'best-practices', 'seo', 'pwa']. Defaults to all categories.",
+                        },
+                        "save_report": {
+                            "type": "string",
+                            "description": "Optional file path to save full HTML or JSON report (e.g. 'reports/lighthouse_target.html')",
                         },
                     },
-                    "required": ["tasks"],
+                    "required": ["url"],
                 },
             },
         }
     )
+
+    # ── Metasploit & Code Audit tools ──────────────────────────────────
+    tools.append(
+        {
+            "type": "function",
+            "function": {
+                "name": "msf_search",
+                "description": "Search Metasploit Framework modules in the Kali sandbox and return structured module paths.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query (e.g. 'eternalblue', 'apache struts', 'cve:2024').",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+        }
+    )
+
+    tools.append(
+        {
+            "type": "function",
+            "function": {
+                "name": "msf_run",
+                "description": "Execute a validated Metasploit module in batch mode inside the Kali sandbox.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "module": {
+                            "type": "string",
+                            "description": "Validated module path (e.g. 'auxiliary/scanner/http/http_version').",
+                        },
+                        "options": {
+                            "type": "object",
+                            "description": "Key-value module options (e.g. {\"RHOSTS\": \"target\", \"RPORT\": \"80\"}).",
+                        },
+                    },
+                    "required": ["module"],
+                },
+            },
+        }
+    )
+
+    tools.append(
+        {
+            "type": "function",
+            "function": {
+                "name": "code_audit_scan",
+                "description": "Read-only SAST source-code security review (semgrep / pattern scan) returning file:line findings.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Local directory or file path to audit read-only.",
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "description": "Optional regex pattern for targeted secret/sink search.",
+                        },
+                        "use_semgrep": {
+                            "type": "boolean",
+                            "description": "Run semgrep --json if available (default true).",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            },
+        }
+    )
+
+    # ── Jina AI web research tools ──────────────────────────────────────
+    from bughunter.agent.jina_reader import JINA_TOOL_SCHEMAS
+    tools.extend(JINA_TOOL_SCHEMAS)
 
     if mcp_manager:
         for schema in mcp_manager.get_tool_schemas():
@@ -1275,7 +1433,9 @@ async def execute_nmap(agent: Any, args: dict[str, Any]) -> str:
                     return "[!] nmap scanning failed inside sandbox."
                 if result_sandbox.exit_code != 0 and not result_sandbox.stdout:
                     return f"[!] nmap scanningFailed({result_sandbox.exit_code}): {result_sandbox.stderr[:500]}"
-                return parse_nmap_xml(result_sandbox.stdout or result_sandbox.stderr, target)
+                raw_xml = result_sandbox.stdout or result_sandbox.stderr
+                _ingest_nmap_surface(agent, raw_xml, target)
+                return parse_nmap_xml(raw_xml, target)
         except Exception as e:
             return f"[!] nmap sandbox fallback failed: {e}"
         return "[!] nmap Not installedor not PATH Medium. pleaseConfirm nmap Installedand join the system PATH."
@@ -1303,7 +1463,30 @@ async def execute_nmap(agent: Any, args: dict[str, Any]) -> str:
 
     if result.returncode != 0 and not result.stdout:
         return f"[!] nmap scanningFailed({result.returncode}): {result.stderr[:500]}"
-    return parse_nmap_xml(result.stdout or result.stderr, target)
+    raw_xml = result.stdout or result.stderr
+    _ingest_nmap_surface(agent, raw_xml, target)
+    return parse_nmap_xml(raw_xml, target)
+
+
+def _ingest_nmap_surface(agent: Any, xml_output: str, target: str) -> None:
+    """Populate SessionState.recon_data and coverage from structured nmap XML."""
+    session = getattr(agent, "session_state", None)
+    if session is None or not hasattr(session, "record_host_surface"):
+        return
+    from bughunter.agent.tool_parsers import parse_nmap_xml_structured
+
+    for host_entry in parse_nmap_xml_structured(xml_output):
+        host_name = (
+            host_entry["hostnames"][0]
+            if host_entry.get("hostnames")
+            else host_entry.get("ip") or target
+        )
+        session.record_host_surface(
+            host_name,
+            ip=host_entry.get("ip", ""),
+            ports=host_entry.get("ports", []),
+            source="nmap",
+        )
 
 
 def is_reserved_ip(ip: str) -> tuple[bool, str]:
@@ -1456,18 +1639,29 @@ async def execute_python(agent: Any, args: dict[str, Any]) -> str:
     if not code.strip():
         return "[!] Code is empty; nothing executed"
 
+    from bughunter.agent.scope_guard import hosts_in_command, target_host
+
     url_matches = re.findall(r"https?://([a-zA-Z0-9._:-]+)(/[^\s'\"`]*)?", code)
+    seen_hosts: set[str] = set()
     for raw_host, path in url_matches:
         # Strip the port before the scope check so an in-scope target referenced
         # with a port (e.g. localhost:3000) is not falsely flagged out of scope.
-        # The fetch tool already compares against urlparse().hostname (no port);
-        # this keeps python_execute consistent with that behavior.
         host = raw_host.split(":", 1)[0].lower()
+        seen_hosts.add(target_host(host) or host)
         host_violation = enforce_host_path_constraints(
             agent,
             host=host,
             path=(path or "").rstrip("/"),
             target=host,
+        )
+        if host_violation:
+            return host_violation
+
+    for extracted_host in hosts_in_command(code):
+        if extracted_host in seen_hosts:
+            continue
+        host_violation = enforce_host_path_constraints(
+            agent, host=extracted_host, target=extracted_host
         )
         if host_violation:
             return host_violation
@@ -1664,6 +1858,14 @@ async def execute_brute_force(agent: Any, args: dict[str, Any]) -> str:
     if not url or not password_field or not passwords:
         return "[!] Missing required parameter: url, password_field, passwords"
 
+    url_violation = _enforce_target_constraints(agent, url)
+    if url_violation:
+        return url_violation
+    if submit_action and submit_url != url:
+        submit_violation = _enforce_target_constraints(agent, submit_url)
+        if submit_violation:
+            return submit_violation
+
     if not isinstance(passwords, list) or not passwords:
         return "[!] passwords MustIs a non-empty list"
 
@@ -1858,24 +2060,26 @@ async def _run_sandbox_tool(agent: Any, command: str, timeout: int = 180) -> str
 
 
 async def execute_nuclei(agent: Any, args: dict[str, Any]) -> str:
-    """Execute Nuclei vulnerability scanner in sandbox."""
+    """Execute Nuclei vulnerability scanner in sandbox with structured JSONL finding ingestion."""
     target = str(args.get("target", "")).strip()
     if not target:
         return "[!] nuclei_scan requires a 'target' parameter"
 
-    cmd_parts = ["nuclei", "-u", target, "-silent", "-nc"]
+    violation = _enforce_target_constraints(agent, target)
+    if violation:
+        return violation
+
+    cmd_parts = ["nuclei", "-u", shlex.quote(target), "-silent", "-nc"]
+    if args.get("jsonl", True):
+        cmd_parts.append("-jsonl")
 
     templates = args.get("templates", "")
     if templates:
-        # Check if it's a category or specific template path
-        if "/" in templates:
-            cmd_parts.extend(["-t", templates])
-        else:
-            cmd_parts.extend(["-t", templates])
+        cmd_parts.extend(["-t", shlex.quote(str(templates))])
 
     severity = args.get("severity", "")
     if severity:
-        cmd_parts.extend(["-severity", severity])
+        cmd_parts.extend(["-severity", shlex.quote(str(severity))])
 
     rate_limit = args.get("rate_limit")
     if rate_limit:
@@ -1883,10 +2087,39 @@ async def execute_nuclei(agent: Any, args: dict[str, Any]) -> str:
 
     tags = args.get("tags", "")
     if tags:
-        cmd_parts.extend(["-tags", tags])
+        cmd_parts.extend(["-tags", shlex.quote(str(tags))])
 
     cmd = " ".join(cmd_parts)
-    return await _run_sandbox_tool(agent, cmd, timeout=180)
+    raw = await _run_sandbox_tool(agent, cmd, timeout=180)
+    _ingest_nuclei_findings(agent, raw, target)
+    return raw
+
+
+def _ingest_nuclei_findings(agent: Any, output: str, target: str) -> None:
+    """Parse Nuclei JSONL output and auto-register candidate VulnerabilityFindings."""
+    session = getattr(agent, "session_state", None)
+    if session is None or not hasattr(session, "add_finding"):
+        return
+    from bughunter.agent.context import VulnerabilityFinding
+    from bughunter.agent.tool_parsers import parse_nuclei_jsonl
+
+    for item in parse_nuclei_jsonl(output, target=target):
+        session.add_finding(
+            VulnerabilityFinding(
+                title=item["title"],
+                severity=item["severity"],
+                cvss=item["cvss"],
+                cwe=item["cwe"],
+                cve=item["cve"],
+                location=item["location"],
+                vuln_type=item["vuln_type"],
+                description=item["description"],
+                evidence=item["evidence"],
+                remediation=item["remediation"],
+                evidence_level="L2",
+                lifecycle_status="pending_verification",
+            )
+        )
 
 
 async def execute_sqlmap(agent: Any, args: dict[str, Any]) -> str:
@@ -1895,19 +2128,23 @@ async def execute_sqlmap(agent: Any, args: dict[str, Any]) -> str:
     if not url:
         return "[!] sqlmap_scan requires a 'url' parameter"
 
-    cmd_parts = ["sqlmap", "-u", f'"{url}"', "--batch", "--smart", "--random-agent"]
+    violation = _enforce_target_constraints(agent, url)
+    if violation:
+        return violation
+
+    cmd_parts = ["sqlmap", "-u", shlex.quote(url), "--batch", "--smart", "--random-agent"]
 
     data = args.get("data", "")
     if data:
-        cmd_parts.extend(["--data", f'"{data}"'])
+        cmd_parts.extend(["--data", shlex.quote(str(data))])
 
     param = args.get("param", "")
     if param:
-        cmd_parts.extend(["-p", param])
+        cmd_parts.extend(["-p", shlex.quote(str(param))])
 
     cookie = args.get("cookie", "")
     if cookie:
-        cmd_parts.extend(["--cookie", f'"{cookie}"'])
+        cmd_parts.extend(["--cookie", shlex.quote(str(cookie))])
 
     level = args.get("level")
     if level:
@@ -1919,15 +2156,15 @@ async def execute_sqlmap(agent: Any, args: dict[str, Any]) -> str:
 
     technique = args.get("technique", "")
     if technique:
-        cmd_parts.extend(["--technique", technique])
+        cmd_parts.extend(["--technique", shlex.quote(str(technique))])
 
     tamper = args.get("tamper", "")
     if tamper:
-        cmd_parts.extend(["--tamper", f'"{tamper}"'])
+        cmd_parts.extend(["--tamper", shlex.quote(str(tamper))])
 
     dbms = args.get("dbms", "")
     if dbms:
-        cmd_parts.extend(["--dbms", dbms])
+        cmd_parts.extend(["--dbms", shlex.quote(str(dbms))])
 
     cmd = " ".join(cmd_parts)
     return await _run_sandbox_tool(agent, cmd, timeout=180)
@@ -1939,47 +2176,83 @@ async def execute_ffuf(agent: Any, args: dict[str, Any]) -> str:
     if not url:
         return "[!] ffuf_fuzz requires a 'url' parameter"
 
+    violation = _enforce_target_constraints(agent, url)
+    if violation:
+        return violation
+
     # Resolve wordlist name to path
     wordlist = args.get("wordlist", "common")
-    wordlist_path = _FFUF_WORDLISTS.get(wordlist, wordlist)
+    wordlist_path = _FFUF_WORDLISTS.get(wordlist, str(wordlist))
     if not wordlist_path.startswith("/"):
         wordlist_path = _FFUF_WORDLISTS.get("common", "/usr/share/seclists/Discovery/Web-Content/common.txt")
 
-    cmd_parts = ["ffuf", "-u", f'"{url}"', "-w", wordlist_path, "-mc", "all", "-ac"]
+    cmd_parts = [
+        "ffuf",
+        "-u",
+        shlex.quote(url),
+        "-w",
+        shlex.quote(wordlist_path),
+        "-mc",
+        "all",
+        "-ac",
+    ]
 
     method = args.get("method", "")
     if method:
-        cmd_parts.extend(["-X", method.upper()])
+        cmd_parts.extend(["-X", shlex.quote(str(method).upper())])
 
     headers = args.get("headers", "")
     if headers:
-        for h in headers.split(";"):
+        for h in str(headers).split(";"):
             h = h.strip()
             if h:
-                cmd_parts.extend(["-H", f'"{h}"'])
+                cmd_parts.extend(["-H", shlex.quote(h)])
 
     data = args.get("data", "")
     if data:
-        cmd_parts.extend(["-d", f'"{data}"'])
+        cmd_parts.extend(["-d", shlex.quote(str(data))])
 
     filter_code = args.get("filter_code", "")
     if filter_code:
-        cmd_parts.extend(["-fc", filter_code])
+        cmd_parts.extend(["-fc", shlex.quote(str(filter_code))])
 
     filter_size = args.get("filter_size", "")
     if filter_size:
-        cmd_parts.extend(["-fs", filter_size])
+        cmd_parts.extend(["-fs", shlex.quote(str(filter_size))])
 
     match_code = args.get("match_code", "")
     if match_code:
-        cmd_parts.extend(["-mc", match_code])
+        cmd_parts.extend(["-mc", shlex.quote(str(match_code))])
 
     rate = args.get("rate")
     if rate:
         cmd_parts.extend(["-rate", str(int(rate))])
 
     cmd = " ".join(cmd_parts)
-    return await _run_sandbox_tool(agent, cmd, timeout=180)
+    raw = await _run_sandbox_tool(agent, cmd, timeout=180)
+    _ingest_discovered_endpoints(agent, raw)
+    return raw
+
+
+def _ingest_discovered_endpoints(agent: Any, output: str) -> None:
+    """Record structured ffuf/gobuster discovered paths into SessionState.recon_data."""
+    session = getattr(agent, "session_state", None)
+    if session is None or not hasattr(session, "recon_data"):
+        return
+    from bughunter.agent.tool_parsers import parse_ffuf_json, parse_gobuster_text
+
+    items = parse_ffuf_json(output)
+    if not items:
+        items = parse_gobuster_text(output)
+    if not items:
+        return
+    endpoints = session.recon_data.setdefault("endpoints", [])
+    existing = {e.get("url") or e.get("path") for e in endpoints if isinstance(e, dict)}
+    for item in items:
+        key = item.get("url") or item.get("path")
+        if key and key not in existing:
+            endpoints.append(item)
+            existing.add(key)
 
 
 async def execute_xss_scan(agent: Any, args: dict[str, Any]) -> str:
@@ -1988,27 +2261,31 @@ async def execute_xss_scan(agent: Any, args: dict[str, Any]) -> str:
     if not url:
         return "[!] xss_scan requires a 'url' parameter"
 
-    cmd_parts = ["dalfox", "url", f'"{url}"']
+    violation = _enforce_target_constraints(agent, url)
+    if violation:
+        return violation
+
+    cmd_parts = ["dalfox", "url", shlex.quote(url)]
 
     param = args.get("param", "")
     if param:
-        cmd_parts.extend(["-p", param])
+        cmd_parts.extend(["-p", shlex.quote(str(param))])
 
     cookie = args.get("cookie", "")
     if cookie:
-        cmd_parts.extend(["-C", f'"{cookie}"'])
+        cmd_parts.extend(["-C", shlex.quote(str(cookie))])
 
     header = args.get("header", "")
     if header:
-        cmd_parts.extend(["-H", f'"{header}"'])
+        cmd_parts.extend(["-H", shlex.quote(str(header))])
 
     blind_url = args.get("blind_url", "")
     if blind_url:
-        cmd_parts.extend(["--blind", blind_url])
+        cmd_parts.extend(["--blind", shlex.quote(str(blind_url))])
 
     custom_payload = args.get("custom_payload", "")
     if custom_payload:
-        cmd_parts.extend(["--custom-payload", f'"{custom_payload}"'])
+        cmd_parts.extend(["--custom-payload", shlex.quote(str(custom_payload))])
 
     cmd = " ".join(cmd_parts)
     return await _run_sandbox_tool(agent, cmd, timeout=180)
@@ -2020,10 +2297,14 @@ async def execute_crawl_urls(agent: Any, args: dict[str, Any]) -> str:
     if not target:
         return "[!] crawl_urls requires a 'target' parameter"
 
+    violation = _enforce_target_constraints(agent, target)
+    if violation:
+        return violation
+
     results: list[str] = []
 
     # Active crawl with Katana
-    katana_parts = ["katana", "-u", f'"{target}"', "-silent", "-nc"]
+    katana_parts = ["katana", "-u", shlex.quote(target), "-silent", "-nc"]
     depth = args.get("depth", 3)
     katana_parts.extend(["-d", str(int(depth))])
 
@@ -2044,7 +2325,7 @@ async def execute_crawl_urls(agent: Any, args: dict[str, Any]) -> str:
     if include_wayback:
         # Extract domain for gau
         domain = target.replace("https://", "").replace("http://", "").split("/")[0]
-        gau_cmd = f'echo "{domain}" | gau --subs --o /dev/stdout 2>/dev/null | head -500'
+        gau_cmd = f"echo {shlex.quote(domain)} | gau --subs --o /dev/stdout 2>/dev/null | head -500"
         gau_result = await _run_sandbox_tool(agent, gau_cmd, timeout=60)
         results.append("\n[gau passive URLs]\n" + gau_result)
 
@@ -2057,18 +2338,22 @@ async def execute_param_discover(agent: Any, args: dict[str, Any]) -> str:
     if not url:
         return "[!] param_discover requires a 'url' parameter"
 
-    cmd_parts = ["arjun", "-u", f'"{url}"']
+    violation = _enforce_target_constraints(agent, url)
+    if violation:
+        return violation
+
+    cmd_parts = ["arjun", "-u", shlex.quote(url)]
 
     method = args.get("method", "GET")
-    cmd_parts.extend(["-m", method.upper()])
+    cmd_parts.extend(["-m", shlex.quote(str(method).upper())])
 
     wordlist = args.get("wordlist", "")
     if wordlist:
-        cmd_parts.extend(["-w", wordlist])
+        cmd_parts.extend(["-w", shlex.quote(str(wordlist))])
 
     headers = args.get("headers", "")
     if headers:
-        cmd_parts.extend(["--headers", f"'{headers}'"])
+        cmd_parts.extend(["--headers", shlex.quote(str(headers))])
 
     rate = args.get("rate")
     if rate:
@@ -2087,13 +2372,38 @@ async def execute_httpx_probe(agent: Any, args: dict[str, Any]) -> str:
     if isinstance(targets, str):
         targets = [targets]
 
-    # Write targets to a temp file for httpx stdin
-    target_list = "\\n".join(targets)
-    cmd_parts = [f'echo -e "{target_list}"', "|", "httpx-toolkit", "-silent"]
-
-    ports = args.get("ports", "")
+    ports = str(args.get("ports", "") or "").strip().strip("\"'").strip()
+    parsed_ports: list[int] = []
     if ports:
-        cmd_parts.extend(["-p", ports])
+        for chunk in ports.split(","):
+            chunk = chunk.strip().strip("\"'")
+            if chunk.isdigit():
+                port_val = int(chunk)
+                if 0 < port_val <= 65535:
+                    parsed_ports.append(port_val)
+        if parsed_ports and all(c.strip().strip("\"'").isdigit() for c in ports.split(",") if c.strip()):
+            ports = ",".join(str(p) for p in parsed_ports)
+
+    for raw_t in targets:
+        violation = _enforce_target_constraints(
+            agent, str(raw_t).strip(), extra_ports=parsed_ports
+        )
+        if violation:
+            return violation
+
+    if parsed_ports:
+        port_violation = enforce_port_constraints(
+            agent, parsed_ports, target=", ".join(str(t) for t in targets)
+        )
+        if port_violation:
+            return port_violation
+
+    # Safely feed targets to httpx stdin via shlex-quoted printf args
+    quoted_targets = " ".join(shlex.quote(str(t)) for t in targets)
+    cmd_parts = [f"printf '%s\\n' {quoted_targets}", "|", "httpx-toolkit", "-silent"]
+
+    if ports:
+        cmd_parts.extend(["-p", shlex.quote(ports)])
 
     title = args.get("title", True)
     if title:
@@ -2125,15 +2435,19 @@ async def execute_wpscan(agent: Any, args: dict[str, Any]) -> str:
     if not url:
         return "[!] wpscan_scan requires a 'url' parameter"
 
-    cmd_parts = ["wpscan", "--url", f'"{url}"', "--no-banner", "--random-user-agent"]
+    violation = _enforce_target_constraints(agent, url)
+    if violation:
+        return violation
+
+    cmd_parts = ["wpscan", "--url", shlex.quote(url), "--no-banner", "--random-user-agent"]
 
     enumerate = args.get("enumerate", "")
     if enumerate:
-        cmd_parts.extend(["-e", enumerate])
+        cmd_parts.extend(["-e", shlex.quote(str(enumerate))])
 
     api_token = args.get("api_token", "")
     if api_token:
-        cmd_parts.extend(["--api-token", api_token])
+        cmd_parts.extend(["--api-token", shlex.quote(str(api_token))])
 
     cmd = " ".join(cmd_parts)
     return await _run_sandbox_tool(agent, cmd, timeout=180)
@@ -2153,11 +2467,68 @@ def _get_sandbox_manager() -> Any:
     return _sandbox_manager
 
 
+def _get_noise_governor(agent: Any) -> Any:
+    """Return per-agent/runtime NoiseGovernor initialized from SafetyConfig."""
+    runtime = getattr(agent, "runtime", None)
+    gov = getattr(runtime, "noise_governor", None) if runtime is not None else None
+    if gov is not None:
+        return gov
+    from bughunter.agent.noise_governor import NoiseGovernor
+
+    safety = getattr(getattr(agent, "config", None), "safety", None)
+    profile = getattr(safety, "noise_profile", "balanced") if safety is not None else "balanced"
+    gov = NoiseGovernor(profile=profile)
+    if runtime is not None:
+        runtime.noise_governor = gov
+    return gov
+
+
 async def execute_kali_sandbox(agent: Any, args: dict[str, Any]) -> str:
     """Execute a command inside the Kali Linux sandbox container."""
+    from bughunter.agent.scope_guard import (
+        INFRA_SAFE_HOSTS,
+        hosts_in_command,
+        is_destructive_command,
+    )
+
     command = str(args.get("command", "") or "").strip()
     if not command:
         return "[!] kali_sandbox_execute requires a 'command' parameter"
+
+    if is_destructive_command(command):
+        session = getattr(agent, "session_state", None)
+        if session is not None and hasattr(session, "add_constraint_violation_event"):
+            session.add_constraint_violation_event(
+                source="tool",
+                action="exploit",
+                tool_name="kali_sandbox_execute",
+                code="destructive_command_blocked",
+                severity="high",
+                summary="Blocked destructive command in Kali sandbox",
+                detail=command[:500],
+            )
+        return "[constraint_violation] Blocked destructive command by safety guardrail."
+
+    for matched_url in re.findall(r"https?://[^\s'\"`;|&]+", command):
+        violation = _enforce_target_constraints(agent, matched_url)
+        if violation:
+            return violation
+
+    session = getattr(agent, "session_state", None)
+    constraints = getattr(session, "task_constraints", None)
+    blocked_set = {b.lower() for b in (getattr(constraints, "blocked_hosts", []) or [])}
+    extracted_hosts = hosts_in_command(command)
+    for host in extracted_hosts:
+        if host in INFRA_SAFE_HOSTS and host not in blocked_set:
+            continue
+        violation = enforce_host_path_constraints(agent, host=host, target=host)
+        if violation:
+            return violation
+
+    governor = _get_noise_governor(agent)
+    paced_hosts = [h for h in extracted_hosts if h not in INFRA_SAFE_HOSTS]
+    for host in paced_hosts[:1]:
+        await governor.acquire(host)
 
     timeout = int(args.get("timeout", 60) or 60)
     timeout = max(5, min(timeout, 300))  # clamp to 5-300s
@@ -2173,10 +2544,10 @@ async def execute_kali_sandbox(agent: Any, args: dict[str, Any]) -> str:
         manager = _get_sandbox_manager()
 
         # Ensure the sandbox container is running
-        session = await manager.start_sandbox(_SANDBOX_SESSION_ID)
-        if session.status != "running":
+        session_obj = await manager.start_sandbox(_SANDBOX_SESSION_ID)
+        if session_obj.status != "running":
             return (
-                f"[!] Kali sandbox failed to start (status: {session.status}). "
+                f"[!] Kali sandbox failed to start (status: {session_obj.status}). "
                 "Ensure Docker is running and the bughunter-kali-sandbox image is built."
             )
 
@@ -2184,6 +2555,11 @@ async def execute_kali_sandbox(agent: Any, args: dict[str, Any]) -> str:
         result = await manager.execute_command(_SANDBOX_SESSION_ID, command, timeout)
         if result is None:
             return "[!] Kali sandbox command execution failed — session not found or not running."
+
+        # Observe output for adaptive rate-limit backoff / recovery
+        combined_output = f"{result.stdout or ''}\n{result.stderr or ''}"
+        for host in paced_hosts[:1]:
+            governor.observe_output(host, combined_output)
 
         # Format output for the LLM
         parts: list[str] = []
@@ -2208,8 +2584,197 @@ async def execute_kali_sandbox(agent: Any, args: dict[str, Any]) -> str:
         return f"[!] Kali sandbox execution error: {e}"
 
 
+async def execute_msf_search(agent: Any, args: dict[str, Any]) -> str:
+    """Search Metasploit modules in the Kali sandbox and return structured module list."""
+    from bughunter.agent.tool_parsers import build_msf_search, parse_msf_search
+
+    query = str(args.get("query", "") or "").strip()
+    if not query:
+        return "[!] msf_search requires a 'query' parameter"
+
+    cmd = build_msf_search(query)
+    raw = await _run_sandbox_tool(agent, cmd, timeout=120)
+    modules = parse_msf_search(raw)
+    if modules:
+        summary = "\n".join(f"  - {m}" for m in modules[:30])
+        return f"[+] Found {len(modules)} Metasploit module(s):\n{summary}\n\n{raw[-1500:]}"
+    return raw
+
+
+async def execute_msf_run(agent: Any, args: dict[str, Any]) -> str:
+    """Run a validated Metasploit module in batch mode with target scope validation."""
+    from bughunter.agent.tool_parsers import build_msf_run, valid_msf_module
+
+    module = str(args.get("module", "") or "").strip()
+    if not valid_msf_module(module):
+        return f"[constraint_violation] Invalid Metasploit module path: {module!r}"
+
+    options = args.get("options") if isinstance(args.get("options"), dict) else {}
+    rhosts = options.get("RHOSTS") or options.get("RHOST") or options.get("rhosts") or options.get("rhost")
+    if rhosts:
+        for tok in str(rhosts).replace(",", " ").split():
+            violation = _enforce_target_constraints(agent, tok)
+            if violation:
+                return violation
+
+    rport_raw = options.get("RPORT") or options.get("rport")
+    if rport_raw is not None:
+        try:
+            rport = int(rport_raw)
+        except (TypeError, ValueError):
+            rport = None
+        if rport is not None:
+            port_violation = enforce_port_constraints(agent, [rport], target=str(rhosts or module))
+            if port_violation:
+                return port_violation
+
+    cmd = build_msf_run(module, {str(k): str(v) for k, v in options.items()})
+    return await _run_sandbox_tool(agent, cmd, timeout=180)
+
+
+_DEFAULT_SAST_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
+    (r"\b(eval|exec)\s*\(", "High", "CWE-95", "Dangerous dynamic code execution"),
+    (r"subprocess\.(?:Popen|run|call)\s*\([^\n]*shell\s*=\s*True", "High", "CWE-78", "Shell command injection risk (shell=True)"),
+    (r"(?:cursor\.execute|db\.query|sql)\s*\([^\n]*f[\"']", "High", "CWE-89", "Potential SQL injection via formatted string"),
+    (r"pickle\.loads?\s*\(|yaml\.load\s*\([^)]*\)", "High", "CWE-502", "Insecure deserialization"),
+    (r"(?:AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA|EC|OPENSSH) PRIVATE KEY-----)", "High", "CWE-798", "Hardcoded secret or private key"),
+    (r"hashlib\.(?:md5|sha1)\s*\(", "Medium", "CWE-327", "Weak cryptographic hash usage"),
+    (r"verify\s*=\s*False", "Medium", "CWE-295", "TLS certificate verification disabled"),
+)
+
+
+async def execute_code_audit(agent: Any, args: dict[str, Any]) -> str:
+    """Perform read-only static code security review (semgrep or built-in pattern scan)."""
+    from pathlib import Path as _Path
+
+    from bughunter.agent.context import VulnerabilityFinding
+    from bughunter.agent.tool_parsers import resolve_cvss
+
+    raw_path = str(args.get("path", "") or "").strip()
+    if not raw_path:
+        return "[!] code_audit_scan requires a 'path' parameter"
+
+    target_path = _Path(raw_path).resolve()
+    if not target_path.exists():
+        return f"[!] Path does not exist: {raw_path}"
+
+    custom_pattern = str(args.get("pattern", "") or "").strip()
+    use_semgrep = bool(args.get("use_semgrep", True))
+    findings_out: list[dict[str, Any]] = []
+
+    if use_semgrep and not custom_pattern:
+        semgrep_bin = shutil.which("semgrep")
+        if semgrep_bin:
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [semgrep_bin, "--config", "auto", "--json", "--quiet", str(target_path)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                )
+                if proc.stdout:
+                    data = json.loads(proc.stdout)
+                    for item in data.get("results", [])[:50]:
+                        extra = item.get("extra", {}) or {}
+                        meta = extra.get("metadata", {}) or {}
+                        sev_raw = str(extra.get("severity") or "WARNING").upper()
+                        sev = {"ERROR": "High", "WARNING": "Medium", "INFO": "Low"}.get(sev_raw, "Medium")
+                        cwes = meta.get("cwe") or []
+                        cwe = str(cwes[0]) if isinstance(cwes, list) and cwes else (str(cwes) if cwes else None)
+                        loc_path = str(item.get("path", "")).replace("\\", "/")
+                        loc = f"{loc_path}:{item.get('start', {}).get('line', 1)}"
+                        findings_out.append({
+                            "title": str(item.get("check_id") or "Semgrep finding"),
+                            "severity": sev,
+                            "cwe": cwe,
+                            "location": loc,
+                            "description": str(extra.get("message") or ""),
+                            "evidence": loc,
+                            "vuln_type": f"sast:{cwe}" if cwe else "sast",
+                        })
+            except Exception:
+                pass
+
+    if not findings_out:
+        files_to_scan = [target_path] if target_path.is_file() else [
+            p for p in target_path.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in {".py", ".js", ".ts", ".tsx", ".php", ".go", ".java", ".rb", ".rs", ".yml", ".yaml", ".json", ".env"}
+            and not any(part in {"node_modules", ".git", "__pycache__", "dist", ".venv", "venv"} for part in p.parts)
+        ][:300]
+
+        patterns = (
+            [(custom_pattern, "Medium", "CWE-20", f"Matched pattern: {custom_pattern}")]
+            if custom_pattern
+            else list(_DEFAULT_SAST_PATTERNS)
+        )
+        compiled = [(re.compile(pat), sev, cwe, desc) for pat, sev, cwe, desc in patterns]
+
+        for fpath in files_to_scan:
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for lineno, line in enumerate(content.splitlines(), 1):
+                for rx, sev, cwe, desc in compiled:
+                    if rx.search(line):
+                        rel = (
+                            fpath.relative_to(target_path).as_posix()
+                            if target_path.is_dir()
+                            else fpath.name
+                        )
+                        loc = f"{rel}:{lineno}"
+                        findings_out.append({
+                            "title": f"{desc} ({fpath.name}:{lineno})",
+                            "severity": sev,
+                            "cwe": cwe,
+                            "location": loc,
+                            "description": f"{desc} at {loc}",
+                            "evidence": f"{loc} -> {line.strip()[:160]}",
+                            "vuln_type": f"sast:{cwe}" if cwe else "sast",
+                        })
+                        if len(findings_out) >= 40:
+                            break
+                if len(findings_out) >= 40:
+                    break
+            if len(findings_out) >= 40:
+                break
+
+    session = getattr(agent, "session_state", None)
+    if session is not None and hasattr(session, "add_finding"):
+        for f in findings_out:
+            session.add_finding(
+                VulnerabilityFinding(
+                    title=f["title"],
+                    severity=f["severity"],
+                    cvss=resolve_cvss(None, f["severity"]),
+                    cwe=f["cwe"],
+                    location=f["location"],
+                    vuln_type=f["vuln_type"],
+                    description=f["description"],
+                    evidence=f["evidence"],
+                    evidence_level="L2",
+                    lifecycle_status="pending_verification",
+                )
+            )
+
+    if not findings_out:
+        return f"[+] Read-only code audit completed on {target_path}: 0 pattern matches."
+
+    lines = [f"[+] Read-only code audit found {len(findings_out)} candidate(s) in {target_path}:"]
+    for item in findings_out[:25]:
+        lines.append(f"  - [{item['severity']}] {item['cwe'] or 'SAST'} {item['location']} — {item['title']}")
+    return "\n".join(lines)
+
+
 async def _execute_spawn_subagents(agent: Any, args: dict[str, Any]) -> str:
     """Execute the spawn_subagents tool: dispatch tasks to sub-agents and return results."""
+    if getattr(agent, "_is_subagent", False):
+        return "[!] Nested sub-agents are disabled inside sub-agents; run the security tools directly."
+
     tasks = args.get("tasks", [])
     if not tasks:
         return "[!] spawn_subagents requires at least one task in the 'tasks' array."
@@ -2248,16 +2813,21 @@ async def _execute_spawn_subagents(agent: Any, args: dict[str, Any]) -> str:
 
     # Merge findings back into main agent's session
     session = getattr(agent, "session_state", None)
-    if session is not None and hasattr(session, "findings"):
-        for r in results:
-            for finding in r.findings:
-                # Avoid duplicates by checking finding_id
-                existing_ids = {
-                    getattr(f, "finding_id", "") for f in session.findings
-                }
-                fid = getattr(finding, "finding_id", "")
-                if fid and fid not in existing_ids:
-                    session.findings.append(finding)
+    if session is not None:
+        if hasattr(session, "add_finding"):
+            for r in results:
+                for finding in r.findings:
+                    session.add_finding(finding)
+        elif hasattr(session, "findings"):
+            for r in results:
+                for finding in r.findings:
+                    # Avoid duplicates by checking finding_id
+                    existing_ids = {
+                        getattr(f, "finding_id", "") for f in session.findings
+                    }
+                    fid = getattr(finding, "finding_id", "")
+                    if fid and fid not in existing_ids:
+                        session.findings.append(finding)
 
     # Merge facts into main blackboard
     board = getattr(getattr(agent, "context", None), "state", None)

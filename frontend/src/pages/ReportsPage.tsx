@@ -4,7 +4,7 @@ import { ReportPreview, ReportPreviewDialog } from "../components/ReportPreviewD
 import { SectionCard } from "../components/SectionCard";
 import { useReportContentQuery, useReportsQuery, useTargetsQuery } from "../hooks/queries";
 import { useT, type TFunction } from "../i18n";
-import type { ReportListItem } from "../types/api";
+import type { ReportFormat, ReportListItem } from "../types/api";
 import { loadUiPreferences, subscribeUiPreferences } from "../utils/preferences";
 
 interface ReportsPageProps {
@@ -28,8 +28,8 @@ export function ReportsPage({ selectedTarget, focus }: ReportsPageProps) {
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [search, setSearch] = useState(selectedTarget ?? "");
   const [reportTarget, setReportTarget] = useState(selectedTarget ?? "");
-  const [generateFormat, setGenerateFormat] = useState<"markdown" | "html">(() => loadUiPreferences().reportFormat);
-  const [kindFilter, setKindFilter] = useState<"all" | "markdown" | "html">("all");
+  const [generateFormat, setGenerateFormat] = useState<ReportFormat>(() => loadUiPreferences().reportFormat);
+  const [kindFilter, setKindFilter] = useState<"all" | ReportFormat>("all");
   const [dateFilter, setDateFilter] = useState<"all" | "today" | "week">("all");
 
   useEffect(() => {
@@ -109,12 +109,19 @@ export function ReportsPage({ selectedTarget, focus }: ReportsPageProps) {
   function handleDownload() {
     const content = previewContent;
     if (!content || !selectedReport) return;
-    const mime = previewKind === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8";
+    const mime = previewKind === "html"
+      ? "text/html;charset=utf-8"
+      : previewKind === "sarif"
+        ? "application/sarif+json;charset=utf-8"
+        : previewKind === "json"
+          ? "application/json;charset=utf-8"
+          : "text/markdown;charset=utf-8";
+    const ext = previewKind === "html" ? "html" : previewKind === "sarif" ? "sarif.json" : previewKind === "json" ? "json" : "md";
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = selectedReport.name || `bughunter-report.${previewKind === "html" ? "html" : "md"}`;
+    anchor.download = selectedReport.name || `bughunter-report.${ext}`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -163,9 +170,11 @@ export function ReportsPage({ selectedTarget, focus }: ReportsPageProps) {
             </label>
             <label className="field report-format-field">
               <span>{t("reports.format")}</span>
-              <select value={generateFormat} onChange={(event) => setGenerateFormat(event.target.value as "markdown" | "html")}>
+              <select value={generateFormat} onChange={(event) => setGenerateFormat(event.target.value as ReportFormat)}>
                 <option value="markdown">{t("reports.markdown")}</option>
                 <option value="html">{t("reports.html")}</option>
+                <option value="json">JSON</option>
+                <option value="sarif">SARIF 2.1.0</option>
               </select>
             </label>
             <button className="primary-btn" disabled={!canGenerate} onClick={handleGenerate} type="button">
@@ -197,10 +206,12 @@ export function ReportsPage({ selectedTarget, focus }: ReportsPageProps) {
             </label>
             <label className="field">
               <span>{t("reports.format_filter")}</span>
-              <select value={kindFilter} onChange={(event) => setKindFilter(event.target.value as "all" | "markdown" | "html")}>
+              <select value={kindFilter} onChange={(event) => setKindFilter(event.target.value as "all" | ReportFormat)}>
                 <option value="all">{t("reports.all")}</option>
                 <option value="markdown">{t("reports.markdown")}</option>
                 <option value="html">{t("reports.html")}</option>
+                <option value="json">JSON</option>
+                <option value="sarif">SARIF 2.1.0</option>
               </select>
             </label>
             <label className="field">
@@ -285,7 +296,7 @@ export function ReportsPage({ selectedTarget, focus }: ReportsPageProps) {
 function reportMatchesFilters(
   report: ReportListItem,
   search: string,
-  kindFilter: "all" | "markdown" | "html",
+  kindFilter: "all" | ReportFormat,
   dateFilter: "all" | "today" | "week",
 ): boolean {
   const keyword = search.trim().toLowerCase();
@@ -324,6 +335,12 @@ function formatSize(value: number, t: TFunction): string {
 
 function reportStatusCopy(report: ReportListItem | null, t: TFunction): string {
   if (!report) return t("reports.no_report_selected");
-  const kind = report.kind === "html" ? t("reports.html_report") : t("reports.markdown_report");
+  const kind = report.kind === "html"
+    ? t("reports.html_report")
+    : report.kind === "sarif"
+      ? "SARIF 2.1.0 report"
+      : report.kind === "json"
+        ? "JSON report"
+        : t("reports.markdown_report");
   return t("reports.report_status", { kind, size: formatSize(report.size_bytes ?? 0, t), date: formatDate(report.modified_at, t) });
 }

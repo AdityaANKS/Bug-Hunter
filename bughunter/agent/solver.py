@@ -238,13 +238,91 @@ def _extract_json(text: str) -> Optional[dict]:
 
 
 async def _structured_call(agent: Any, prompt: str, *, max_tokens: int = 900) -> str:
-    """Structured LLM call without tools (used for Reason / Conclude)."""
-    client = agent._get_client()
+    """Structured LLM call without tools (used for Reason / Conclude).
+
+    Prefers a configured FAST-tier pool model (e.g. nemotron-3.5-bolt-e4b) with
+    thinking disabled to spread RPM load and reduce latency, falling back to
+    the primary model via _call_with_persistent_retries on failure.
+    """
+    from bughunter.agent.llm_client import (
+        _apply_provider_model_params,
+        _call_with_persistent_retries,
+        _resolve_model_entry,
+    )
+
     messages = [{"role": "user", "content": prompt}]
+    llm_cfg = getattr(getattr(agent, "config", None), "llm", None)
+    pool = getattr(llm_cfg, "model_pool", None) or []
+
+    # Use FAST-tier model when explicitly available in pool (e.g. nemotron-3.5-bolt-e4b)
+    if pool:
+        try:
+            from bughunter.config.schema import ModelTier
+            from bughunter.config.settings import make_openai_client_for_tier
+
+            tier_result = make_openai_client_for_tier(agent.config, ModelTier.FAST)
+            if tier_result is not None:
+                fast_client, fast_model = tier_result
+                fast_entry = _resolve_model_entry(agent, fast_model)
+                fast_provider = str(
+                    getattr(fast_entry, "provider", "") or getattr(llm_cfg, "provider", "") or ""
+                )
+                fast_kwargs: dict[str, Any] = {
+                    "model": fast_model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.2,
+                }
+                _apply_provider_model_params(
+                    fast_kwargs,
+                    llm=llm_cfg,
+                    provider=fast_provider,
+                    model=fast_model,
+                    entry=fast_entry,
+                    has_tools=False,
+                    force_disable_thinking=True,
+                )
+                loop = asyncio.get_running_loop()
+                resp = await loop.run_in_executor(
+                    None, lambda: fast_client.chat.completions.create(**fast_kwargs)
+                )
+                if resp and getattr(resp, "choices", None) and resp.choices:
+                    from bughunter.agent.pricing import record_llm_usage
+
+                    record_llm_usage(agent, resp, model=fast_model, provider=fast_provider)
+                    content = getattr(resp.choices[0].message, "content", "") or ""
+                    if content:
+                        return content
+        except Exception:
+            pass
+
+    client = agent._get_client()
     kwargs = build_chat_completion_kwargs(agent, messages, max_tokens=max_tokens, temperature=0.2)
-    response = client.chat.completions.create(**kwargs)
-    if response and response.choices:
-        return response.choices[0].message.content or ""
+    _apply_provider_model_params(
+        kwargs,
+        llm=llm_cfg,
+        provider=str(getattr(llm_cfg, "provider", "") or ""),
+        model=str(getattr(llm_cfg, "model", "") or ""),
+        entry=_resolve_model_entry(agent, str(getattr(llm_cfg, "model", "") or "")),
+        has_tools=False,
+        force_disable_thinking=True,
+    )
+
+    try:
+        response, _ = await _call_with_persistent_retries(
+            agent,
+            lambda: client.chat.completions.create(**kwargs),
+            "Structured-Reason",
+            base_kwargs=kwargs,
+        )
+        if response and getattr(response, "choices", None) and response.choices:
+            from bughunter.agent.pricing import record_llm_usage
+
+            record_llm_usage(agent, response)
+            msg = response.choices[0].message
+            return getattr(msg, "content", "") or ""
+    except Exception as exc:
+        print(f"[!] Structured call error: {exc}", flush=True)
     return ""
 
 
@@ -294,7 +372,8 @@ def _reason_prompt(board: Blackboard, max_intents: int) -> str:
         "- If you are still in open of intent And currently facts no revelation than open intents A more valuable new direction,"
         "Return {\"complete\": false}(not mentioning new directions), let open intents Keep pushing.\n"
         f"- Most raised at one time {max_intents}  high-value, non-overlapping, independently pursuable directions, each focused on a core approach.\n"
-        "- Descriptions should be concise and focused, not verbose; different intents should cover different dimensions.\n\n"
+        "- Descriptions should be concise and focused, not verbose; different intents should cover different dimensions.\n"
+        "- Phrases like 'using the project' or 'using bughunter' mean using BugHunter's security tools on the target (focus on security recon and vulnerability testing).\n\n"
         "## Blackboardpicture\n```\n" + board.to_prompt_graph() + "\n```\n"
     )
 
@@ -350,31 +429,13 @@ def _explore_context(board: Blackboard, intent: BoardIntent, step: int, max_roun
         )
 
     return (
-        f"[Exploration direction {intent.id} · Step {step}/{max_rounds} ]\n"
-        f"Target(goal): {board.goal}\n"
-        f"Current exploration direction: {intent.description}{from_desc}\n"
+        f"[Explore {intent.id} | Step {step}/{max_rounds}]\n"
+        f"Goal: {board.goal}\n"
+        f"Direction: {intent.description}{from_desc}\n"
         f"{conclude_override}"
         f"{tc_block}\n"
-        "## Execution Rules (Must Follow)\n"
-        "1. Execute with tools around the current direction, each step must have tool calls + response analysis.\n"
-        "2. ⚠ Absolutely block duplicate calls of the same tool+arguments that appeared in the 'previously executed tools' list above.\n"
-        "3. ⚠ Only fetch the same URL once — if already fetched, analyze based on existing results.\n"
-        "4. If this direction is a dead-end, clearly explain why and stop.\n"
-        "5. ⚠ **PREFER `spawn_subagents` over parallel tool calls** when you have 2+ independent tasks.\n"
-        "   Each sub-agent has FULL tool access and runs autonomously with its own AI model.\n"
-        "\n## Tool Usage Chain (Select by Target Type)\n"
-        "🤖 **Multi-Task Parallel (PREFERRED for 2+ independent tasks):**\n"
-        "  spawn_subagents(tasks=[{task:'Scan ports on target'}, {task:'Enumerate dirs on target'}, ...])\n"
-        "  → Each sub-agent runs independently with full tool access, returns findings + facts\n"
-        "  → Use this FIRST when you need to run recon, scanning, or testing across multiple dimensions\n\n"
-        "Web Pentest Standard Chain (single-task or follow-up):\n"
-        "  ① js_recon(url=target) — Extract JS endpoints + auto unauthorized probing (**call first**)\n"
-        "  ② dir_enum(url=target) — Directory enumeration\n"
-        "  ③ space_search(domain=domain) — Space mapping\n"
-        "  ④ subdomain_enum(domain=domain) — Subdomain enumeration\n"
-        "  ⑤ unauth_test(base_url, endpoints) — Unauthorized access verification on discovered endpoints\n"
-        "  ⑥ fetch(url, method) — Single request probe (only for specific paths not covered by js_recon/dir_enum)\n"
-        "Chrome MCP Chain: chrome_navigate → chrome_read_page/chrome_get_web_content → Analysis (don't repeatedly navigate)\n"
+        "Act directly via tools (no duplicate tool+args, no same-URL re-fetch, no preamble). "
+        "Use `spawn_subagents` for 2+ independent tasks. If dead-end, state why and stop."
     )
 
 
@@ -387,12 +448,12 @@ def _is_duplicate_intent(board: Blackboard, new_desc: str) -> bool:
     if not abandoned:
         return False
     new_lower = new_desc.lower()
-    new_words = set(re.findall(r"[a-zA-Zone-Yi]{2,}", new_lower))
+    new_words = set(re.findall(r"[a-zA-Z0-9_]{2,}", new_lower))
     if len(new_words) < 3:
         return False
     for existing in abandoned:
         old_lower = existing.description.lower()
-        old_words = set(re.findall(r"[a-zA-Zone-Yi]{2,}", old_lower))
+        old_words = set(re.findall(r"[a-zA-Z0-9_]{2,}", old_lower))
         if len(old_words) < 3:
             continue
         overlap = len(new_words & old_words) / max(len(new_words | old_words), 1)
@@ -404,6 +465,24 @@ def _is_duplicate_intent(board: Blackboard, new_desc: str) -> bool:
 async def reason_step(agent: Any, board: Blackboard, max_intents: int) -> dict:
     raw = await _structured_call(agent, _reason_prompt(board, max_intents), max_tokens=1200)
     parsed = _extract_json(raw)
+    if not parsed or (not parsed.get("complete") and not parsed.get("intents")):
+        # If model failed to output valid JSON or zero intents on initial step, bootstrap exploration
+        if len(board.intents) == 0:
+            target_str = board.origin or getattr(getattr(agent, "context", None), "state", None).target or "target"
+            seed_fact_id = board.facts[0].id if board.facts else "f001"
+            return {
+                "complete": False,
+                "intents": [
+                    {
+                        "from": [seed_fact_id],
+                        "description": f"Perform passive reconnaissance, web fingerprinting, and endpoint discovery on {target_str}",
+                    },
+                    {
+                        "from": [seed_fact_id],
+                        "description": f"Scan open ports and analyze accessible web services and HTTP headers on {target_str}",
+                    },
+                ],
+            }
     return parsed or {}
 
 
@@ -426,12 +505,16 @@ async def explore_step(
         agent.context.state.target, auto_mode=True, user_input=intent.description
     )
     evidence_start = len(evidence_buffer)
-    tc_start = len(board.tool_calls)
     last_text = ""
-    prev_tc_count = tc_start
+    prev_total_tc = board.total_tool_calls
     no_new_tc_streak = 0
     for step in range(1, max_tool_rounds + 1):
         ctx = _explore_context(board, intent, step, max_tool_rounds)
+        runtime_obj = getattr(agent, "runtime", None)
+        if runtime_obj is not None and hasattr(runtime_obj, "drain_steer"):
+            steers = runtime_obj.drain_steer()
+            if steers:
+                ctx += "\n\n" + "\n".join(f"[Operator steer] {s}" for s in steers)
         text = await call_llm_auto(agent, system_prompt, ctx, stream_sink=stream_sink)
         last_text = text or ""
         if not skip_context_write:
@@ -444,25 +527,35 @@ async def explore_step(
         if any(m in last_text for m in _DEAD_END_MARKERS) and step >= 2:
             break
         # Reference Cairn checkpoint:compare tool_calls count before/after this step — no increase means model is idle
-        cur_tc_count = len(board.tool_calls)
-        if cur_tc_count == prev_tc_count:
+        cur_total_tc = board.total_tool_calls
+        delta_tc = cur_total_tc - prev_total_tc
+        if delta_tc <= 0:
             no_new_tc_streak += 1
             if no_new_tc_streak >= 2:
                 last_text += "\n[!] No new tool calls for 2 consecutive steps (idle), terminating this direction."
                 break
         else:
             # Check if all new calls in this step are duplicates(same tool+key_args has appeared before)
-            new_tcs = board.tool_calls[prev_tc_count:]
-            all_repeated = all(
-                any(old.tool == tc.tool and old.key_args == tc.key_args
-                    for old in board.tool_calls[:prev_tc_count])
-                for tc in new_tcs
-            ) if new_tcs else True
+            kept = len(board.tool_calls)
+            if delta_tc <= kept:
+                new_tcs = board.tool_calls[-delta_tc:]
+                old_tcs = board.tool_calls[:-delta_tc]
+            else:
+                new_tcs = list(board.tool_calls)
+                old_tcs = []
+            all_repeated = (
+                all(
+                    any(old.tool == tc.tool and old.key_args == tc.key_args for old in old_tcs)
+                    for tc in new_tcs
+                )
+                if new_tcs and old_tcs
+                else False
+            )
             if all_repeated and step >= 2:
                 last_text += "\n[!] All tool calls in this step are duplicates, terminating this direction."
                 break
             no_new_tc_streak = 0
-        prev_tc_count = cur_tc_count
+        prev_total_tc = cur_total_tc
 
     # ── Cairn improvement #2: Conclude Phase(Reference explore-conclude.md)──────
     # Regardless of how explore ended(roundNumber exhausted/advance/dead-end/idling), all enter conclude Phase.
@@ -579,6 +672,13 @@ async def solve(
             )
 
         while steps < max_steps and not board.completed:
+            scan_budget = getattr(getattr(agent, "runtime", None), "scan_budget", None)
+            if scan_budget is not None:
+                scan_budget.check_phase_advance()
+                if scan_budget.is_expired():
+                    emit("budget_expired", {"steps": steps})
+                    break
+
             cur_checkpoint = _graph_checkpoint()
             open_intents = board.open_intents()
             skip_reason = (cur_checkpoint == last_checkpoint and open_intents)
@@ -715,6 +815,56 @@ async def solve(
                     board.add_fact(f"[Unverified] Explore {intent.id}:{note}", source="verify")
                     emit("hallucination", {"intent_id": intent.id, "flags": fake_flags})
                 elif advanced and fact:
+                    # ── Optional debate validation ──────────────────────────
+                    debate_confirmed = True  # default: skip debate
+                    debate_result = None
+                    agent_config = getattr(agent, "config", None)
+                    debate_enabled = getattr(agent_config, "debate_findings", False) if agent_config else False
+                    if not debate_enabled and agent_config:
+                        # Check session config as fallback
+                        session_cfg = getattr(agent_config, "session", None)
+                        if session_cfg:
+                            debate_enabled = getattr(session_cfg, "debate_findings", False)
+
+                    if debate_enabled and any(
+                        marker in fact.lower()
+                        for marker in [
+                            "vulnerability", "vuln", "xss", "sqli", "injection",
+                            "rce", "bypass", "exploit", "critical", "high",
+                            "unauthorized", "leaked", "exposed",
+                        ]
+                    ):
+                        try:
+                            from bughunter.agent.debate import run_debate
+                            evidence_text = "\n".join(evidence_buffer[-20:])
+                            debate_result = await run_debate(
+                                agent, fact, evidence_text,
+                                max_rounds=2,
+                                stream_sink=stream_sink,
+                            )
+                            debate_confirmed = debate_result.is_confirmed
+                            if not debate_confirmed:
+                                fact = f"[Debated: confidence={debate_result.confidence:.0%}] {fact}"
+                        except Exception as debate_err:
+                            emit("debug", {"debate_error": str(debate_err)})
+
+                    # ── Assemble proof if collector is active ──────────────
+                    try:
+                        from bughunter.agent.proof_collector import get_proof_collector
+                        pc = get_proof_collector()
+                        if pc.evidence_count > 0:
+                            pc.set_target(board.origin or "")
+                            pc.assemble_proof(
+                                finding_id=intent.id,
+                                finding_summary=fact,
+                                severity="high" if debate_confirmed else "low",
+                                vuln_type=intent.description[:50],
+                                debate_result=debate_result,
+                            )
+                            pc.clear_buffer()
+                    except Exception:
+                        pass  # proof assembly should never break the solver
+
                     new_fact = board.conclude_intent(intent.id, fact)
                     emit(
                         "conclude",

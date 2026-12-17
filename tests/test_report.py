@@ -63,6 +63,85 @@ class TestReportGenerator:
         assert path.suffix == ".html"
         assert path.exists()
 
+    def test_generate_html_report_escapes_xss_payloads(self, tmp_path, monkeypatch):
+        from bughunter.agent.context import SessionState, VulnerabilityFinding
+        from bughunter.report.generator import generate_report
+
+        monkeypatch.setattr(
+            "bughunter.report.generator._generate_attack_summary_from_session",
+            lambda _session: "",
+        )
+        session = SessionState(target='https://example.com/<script>alert("t")</script>')
+        finding = VulnerabilityFinding(
+            title='Stored XSS <img src=x onerror="alert(1)">',
+            severity="High",
+            vuln_type="XSS",
+            description="Payload: <script>alert(document.cookie)</script>",
+            evidence="https://example.com/search?q=<script>alert(1)</script>",
+        )
+        finding.mark_verified(note="<svg onload=alert(1)>")
+        session.add_finding(finding)
+
+        path = generate_report(
+            session,
+            str(tmp_path / "xss_report.html"),
+            report_format="html",
+        )
+        html = path.read_text(encoding="utf-8")
+        assert "<script>" not in html
+        assert "<img src=x" not in html
+        assert "&lt;script&gt;" in html
+
+    def test_generate_attack_summary_skips_when_no_api_key(self, monkeypatch):
+        from bughunter.agent.context import SessionState
+        from bughunter.config.schema import BugHunterConfig
+        from bughunter.report.generator import _generate_attack_summary_from_session
+
+        cfg = BugHunterConfig()
+        cfg.llm.api_key = ""
+        monkeypatch.setattr("bughunter.config.settings.load_config", lambda: cfg)
+        assert _generate_attack_summary_from_session(SessionState(target="example.com")) == ""
+
+    def test_verifier_verify_builds_verified_and_rejected_findings(self, monkeypatch):
+        from bughunter.agent.context import VulnerabilityFinding
+        from bughunter.report.verifier import (
+            VerificationStatus,
+            VerifierExecutor,
+            VulnerabilityVerifier,
+        )
+
+        verifier = VulnerabilityVerifier("https://example.com")
+        f_ok = VulnerabilityFinding(title="SQLi", severity="High", vuln_type="sql_injection")
+        f_bad = VulnerabilityFinding(title="XSS", severity="Medium", vuln_type="xss")
+
+        monkeypatch.setattr(
+            VerifierExecutor,
+            "execute_poc",
+            classmethod(lambda cls, poc_code, timeout=30: (0, "[CONFIRMED] SQLi detected")),
+        )
+        vf_ok = verifier.verify(f_ok)
+        assert vf_ok.status == VerificationStatus.VERIFIED
+        assert "SQLi detected" in vf_ok.verified_evidence
+
+        monkeypatch.setattr(
+            VerifierExecutor,
+            "execute_poc",
+            classmethod(lambda cls, poc_code, timeout=30: (0, "[REJECTED] Not vulnerable")),
+        )
+        vf_bad = verifier.verify(f_bad)
+        assert vf_bad.status == VerificationStatus.REJECTED
+        assert vf_bad.rejection_reason
+
+    def test_report_content_filter_strips_think_tags_cleanly(self):
+        from bughunter.report.filter import ReportContentFilter
+
+        filtered = ReportContentFilter.filter(
+            "<thinking>secret reasoning</thinking>Clean finding.<thinking>unclosed"
+        )
+        assert filtered == "Clean finding."
+        assert "</thinking>" not in filtered
+        assert "secret reasoning" not in filtered
+
     def test_report_contains_target(self, tmp_path):
         from bughunter.report.generator import generate_report
 

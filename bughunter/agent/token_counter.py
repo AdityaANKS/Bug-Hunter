@@ -123,24 +123,59 @@ def truncate_messages(
     if len(body) <= min_recent:
         return system_msgs + body
 
-    recent = body[-min_recent:]
-    middle = body[:-min_recent]
+    # Group [assistant(tool_calls), tool, tool, ...] as atomic units so tool
+    # responses are never orphaned from their calling assistant message.
+    groups: list[list[dict]] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        msg = body[i]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            group = [msg]
+            j = i + 1
+            while j < n and body[j].get("role") == "tool":
+                group.append(body[j])
+                j += 1
+            groups.append(group)
+            i = j
+        elif msg.get("role") == "tool":
+            # Drop orphaned tool messages with no preceding assistant(tool_calls)
+            i += 1
+        else:
+            groups.append([msg])
+            i += 1
+
+    if not groups:
+        return system_msgs
+
+    recent_groups: list[list[dict]] = []
+    recent_msg_count = 0
+    split_idx = len(groups)
+    while split_idx > 0 and recent_msg_count < min_recent:
+        split_idx -= 1
+        grp = groups[split_idx]
+        recent_groups.insert(0, grp)
+        recent_msg_count += len(grp)
+
+    middle_groups = groups[:split_idx]
+    recent = [m for grp in recent_groups for m in grp]
 
     notice = {"role": "system", "content": _TRUNCATION_NOTICE}
     base_tokens = estimate_tokens(system_msgs) + estimate_tokens(recent)
     base_tokens += estimate_message_tokens(notice)
 
-    kept_middle: list[dict] = []
+    kept_middle_groups: list[list[dict]] = []
     running = base_tokens
-    # Add middle messages from newest to oldest until the budget is exhausted.
-    for msg in reversed(middle):
-        cost = estimate_message_tokens(msg)
+    # Add middle message groups from newest to oldest until the budget is exhausted.
+    for grp in reversed(middle_groups):
+        cost = sum(estimate_message_tokens(m) for m in grp)
         if running + cost > max_tokens:
             break
         running += cost
-        kept_middle.insert(0, msg)
+        kept_middle_groups.insert(0, grp)
 
-    truncated_any = len(kept_middle) < len(middle)
+    kept_middle = [m for grp in kept_middle_groups for m in grp]
+    truncated_any = (len(kept_middle) + len(recent)) < len(body)
     result = list(system_msgs)
     if truncated_any:
         result.append(notice)

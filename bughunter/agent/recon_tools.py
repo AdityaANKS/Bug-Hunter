@@ -127,7 +127,7 @@ def _dedup_cap(items: list[str], cap: int) -> list[str]:
 
 async def _engine_fofa(client: Any, query: str, size: int, cfg: Any) -> tuple[list[dict], str]:
     if not (cfg.fofa_email and cfg.fofa_key):
-        return [], "fofa: not yetConfiguration fofa_email/fofa_key"
+        return [], "fofa: Not configured (fofa_email/fofa_key)"
     fields = "host,ip,port,title,domain,server,protocol"
     params = {
         "email": cfg.fofa_email,
@@ -152,7 +152,7 @@ async def _engine_fofa(client: Any, query: str, size: int, cfg: Any) -> tuple[li
 
 async def _engine_hunter(client: Any, query: str, size: int, cfg: Any) -> tuple[list[dict], str]:
     if not cfg.hunter_key:
-        return [], "hunter: not yetConfiguration hunter_key"
+        return [], "hunter: Not configured (hunter_key)"
     end = datetime.now()
     start = end - timedelta(days=365)
     params = {
@@ -183,7 +183,7 @@ async def _engine_hunter(client: Any, query: str, size: int, cfg: Any) -> tuple[
 
 async def _engine_quake(client: Any, query: str, size: int, cfg: Any) -> tuple[list[dict], str]:
     if not cfg.quake_key:
-        return [], "quake: not yetConfiguration quake_key"
+        return [], "quake: Not configured (quake_key)"
     body = {"query": query, "start": 0, "size": min(size, 100), "ignore_cache": True}
     r = await client.post(
         "https://quake.360.net/api/v3/search/quake_service",
@@ -208,7 +208,7 @@ async def _engine_quake(client: Any, query: str, size: int, cfg: Any) -> tuple[l
 
 async def _engine_shodan(client: Any, query: str, size: int, cfg: Any) -> tuple[list[dict], str]:
     if not cfg.shodan_key:
-        return [], "shodan: not yetConfiguration shodan_key"
+        return [], "shodan: Not configured (shodan_key)"
     r = await client.get(
         "https://api.shodan.io/shodan/host/search",
         params={"key": cfg.shodan_key, "query": query},
@@ -231,7 +231,7 @@ async def _engine_shodan(client: Any, query: str, size: int, cfg: Any) -> tuple[
 
 async def _engine_zoomeye(client: Any, query: str, size: int, cfg: Any) -> tuple[list[dict], str]:
     if not cfg.zoomeye_key:
-        return [], "zoomeye: not yetConfiguration zoomeye_key"
+        return [], "zoomeye: Not configured (zoomeye_key)"
     body = {"qbase64": _b64(query), "page": 1, "pagesize": min(size, 100)}
     r = await client.post(
         "https://api.zoomeye.org/v2/search",
@@ -254,7 +254,7 @@ async def _engine_zoomeye(client: Any, query: str, size: int, cfg: Any) -> tuple
 
 async def _engine_zerozone(client: Any, query: str, size: int, cfg: Any) -> tuple[list[dict], str]:
     if not cfg.zerozone_key:
-        return [], "zerozone: not yetConfiguration zerozone_key"
+        return [], "zerozone: Not configured (zerozone_key)"
     body = {
         "title": query, "query_type": "site", "page": 1,
         "pagesize": min(size, 100), "zone_key_id": cfg.zerozone_key,
@@ -335,7 +335,7 @@ async def execute_space_search(agent: Any, args: dict[str, Any]) -> str:
             extra = " | ".join(x for x in (rec.get("title", ""), rec.get("server", "")) if x)
             out.append(line + (f"  [{extra}]" if extra else ""))
         if not recs:
-            out.append("  (noneResultOr Not configured key)")
+            out.append("  (no results or API key Not configured)")
     return "\n".join(out)
 
 
@@ -383,7 +383,7 @@ async def execute_subdomain_enum(agent: Any, args: dict[str, Any]) -> str:
         except Exception as e:
             notes.append(f"Passive aggregation exception: {e}")
     else:
-        notes.append("not yetConfigurationany spatial mapping key,Skippedpassive aggregation")
+        notes.append("no space-mapping API keys configured, skipped passive aggregation")
 
     # 2) Active: small dictionary DNS Analytical blasting
     if do_brute:
@@ -402,11 +402,11 @@ async def execute_subdomain_enum(agent: Any, args: dict[str, Any]) -> str:
                     pass
 
         await asyncio.gather(*(resolve(s) for s in _SUBDOMAIN_BRUTE))
-        notes.append(f"DNS Explosive Dictionary {len(_SUBDOMAIN_BRUTE)} strip")
+        notes.append(f"DNS brute-force ({len(_SUBDOMAIN_BRUTE)} wordlist entries)")
 
     subs = sorted(found)
-    head = [f"# Subdomain enumeration — {domain}  common {len(subs)} indivual", "  " + "; ".join(notes)]
-    return "\n".join(head + [f"  {s}" for s in subs]) if subs else "\n".join(head + ["  (not yetFindingsubdomain)"])
+    head = [f"# Subdomain enumeration — {domain} ({len(subs)} found)", "  " + "; ".join(notes)]
+    return "\n".join(head + [f"  {s}" for s in subs]) if subs else "\n".join(head + ["  (no subdomains found)"])
 
 
 def _key_field(engine: str) -> str:
@@ -420,7 +420,7 @@ def _key_field(engine: str) -> str:
 
 
 def extract_from_js(content: str, base_host: str = "") -> dict[str, list[str]]:
-    """from HTML/JS textMediumextract urls / paths / domains / secretsError 500 (Server Error)!!1500.That’s an error.There was an error. Please try again later.That’s all we know.
+    """Extract urls / paths / domains / secrets from HTML/JS text.
 
     Key improvements (Reference URLFinder):
     1. broadPathmatch——within any quotation marks /xxx/yyy Extract all, no keyword whitelist restrictions

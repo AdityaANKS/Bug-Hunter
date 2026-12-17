@@ -6,6 +6,7 @@ and press finding_id Remove overlap and merge SessionState, enable the pluginRes
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -51,6 +52,23 @@ def plugin_finding_to_vuln_finding(
         prefix = f"[plug-in:{source}] "
         description = f"{prefix}{description}" if description else prefix.strip()
 
+    target = (finding.target or "").strip()
+    if target:
+        if target not in description:
+            description = f"{description} (target: {target})".strip()
+        if not evidence_text:
+            evidence_text = f"target={target}"
+        elif target not in evidence_text:
+            evidence_text = f"target={target} | {evidence_text}"
+
+    finding_id = ""
+    if target:
+        digest = hashlib.sha256(
+            f"{finding.vuln_type}|{finding.title}|{target}".encode("utf-8")
+        ).hexdigest()[:12]
+        prefix_id = (finding.vuln_type or finding.title or "plugin")[:32]
+        finding_id = f"{prefix_id}_{digest}"
+
     return VulnerabilityFinding(
         title=finding.title,
         severity=RISK_TO_SEVERITY.get(finding.risk, "Info"),
@@ -60,6 +78,7 @@ def plugin_finding_to_vuln_finding(
         remediation=finding.remediation,
         evidence_level=_evidence_level_for(finding.confidence),
         lifecycle_status="pending_verification",
+        finding_id=finding_id,
     )
 
 

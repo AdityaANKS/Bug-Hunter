@@ -72,6 +72,7 @@
   "help.findings": "[cyan]findings[/]            列出当前会话所有发现",
   "help.pool": "[cyan]pool[/]               显示 AI 模型池",
   "help.config": "[cyan]config[/]              显示当前 LLM 供应商和模型配置",
+  "help.budget": "[cyan]budget[/] [dim]\u003cmin\u003e[/]       设置/查看扫描时间预算 (例如 budget 30)",
 
   "status.title": "Current status",
   "status.target": "Target: [bold]{target}[/]",
@@ -251,6 +252,7 @@
   "tui.slash_sandbox": "管理 Kali Linux 沙箱 (启动 / 停止 / 执行)",
   "tui.slash_findings": "列出当前会话所有发现",
   "tui.slash_pool": "显示 AI 模型池",
+  "tui.slash_budget": "设置或查看扫描时间预算（分钟）",
   "tui.slash_quit": "quit TUI",
 
   "tui.prompt_target": "Target URL / domain name / IP:",

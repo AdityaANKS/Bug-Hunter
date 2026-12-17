@@ -1,0 +1,21 @@
+name: external-asm
+version: '1.0.0'
+description: Continuous external Attack Surface Management (ASM) and posture monitoring.
+target_type: cidr
+variables:
+  passive_only: true
+phases:
+  - name: perimeter_discovery
+    description: Map exposed IPs, open administrative services, and TLS certificates.
+    agents: [recon]
+    tools: [nmap, testssl]
+    timeout_seconds: 600
+  - name: misconfig_triage
+    description: Detect exposed dashboards, outdated SSL ciphers, and misconfigurations.
+    agents: [classifier]
+    tools: [nikto]
+    timeout_seconds: 600
+  - name: posture_summary
+    description: Generate external exposure score and remediation roadmap.
+    agents: [report]
+    timeout_seconds: 300

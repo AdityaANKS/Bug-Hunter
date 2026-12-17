@@ -6,8 +6,11 @@ using paramiko, isolated from the Docker lifecycle management.
 
 from __future__ import annotations
 
+import contextlib
+import threading
 import time
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass
@@ -23,6 +26,32 @@ class CommandResult:
 
 # Maximum output size before truncation (256 KB).
 _MAX_OUTPUT_BYTES = 256 * 1024
+
+
+def _read_bounded_stream(stream: Any, max_bytes: int, result_box: dict[str, Any]) -> None:
+    """Read a stream up to max_bytes while draining any excess to avoid pipe deadlock."""
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(max_bytes)
+            if not chunk:
+                break
+            if total < max_bytes:
+                take = min(len(chunk), max_bytes - total)
+                chunks.append(chunk[:take])
+                total += take
+                if take < len(chunk):
+                    truncated = True
+            else:
+                truncated = True
+            if len(chunk) < max_bytes:
+                break
+    except Exception:
+        pass
+    result_box["data"] = b"".join(chunks)
+    result_box["truncated"] = truncated
 
 
 def ssh_exec(
@@ -72,14 +101,34 @@ def ssh_exec(
         )
 
         _stdin, _stdout, _stderr = client.exec_command(command, timeout=timeout)
+        with contextlib.suppress(Exception):
+            _stdin.close()
 
-        raw_out = _stdout.read(_MAX_OUTPUT_BYTES)
-        raw_err = _stderr.read(_MAX_OUTPUT_BYTES)
+        out_box: dict[str, Any] = {"data": b"", "truncated": False}
+        err_box: dict[str, Any] = {"data": b"", "truncated": False}
+        t_out = threading.Thread(
+            target=_read_bounded_stream, args=(_stdout, _MAX_OUTPUT_BYTES, out_box), daemon=True
+        )
+        t_err = threading.Thread(
+            target=_read_bounded_stream, args=(_stderr, _MAX_OUTPUT_BYTES, err_box), daemon=True
+        )
+        t_out.start()
+        t_err.start()
+        t_out.join(timeout=timeout + 2)
+        t_err.join(timeout=timeout + 2)
+
+        raw_out: bytes = out_box["data"]
+        raw_err: bytes = err_box["data"]
         exit_code = _stdout.channel.recv_exit_status()
 
         elapsed = int((time.monotonic() - start) * 1000)
 
-        truncated = len(raw_out) >= _MAX_OUTPUT_BYTES or len(raw_err) >= _MAX_OUTPUT_BYTES
+        truncated = bool(
+            out_box["truncated"]
+            or err_box["truncated"]
+            or len(raw_out) >= _MAX_OUTPUT_BYTES
+            or len(raw_err) >= _MAX_OUTPUT_BYTES
+        )
 
         return CommandResult(
             stdout=raw_out.decode("utf-8", errors="replace"),
@@ -120,10 +169,9 @@ def ssh_check_ready(
     """
     import paramiko
 
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-
     for attempt in range(retries):
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
             client.connect(
                 hostname=host,
@@ -134,9 +182,10 @@ def ssh_check_ready(
                 look_for_keys=False,
                 allow_agent=False,
             )
-            client.close()
             return True
         except Exception:
             if attempt < retries - 1:
                 time.sleep(delay)
+        finally:
+            client.close()
     return False

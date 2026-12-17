@@ -65,6 +65,7 @@ def save_target_state(
     command: str,
     session_file: Optional[str] = None,
     runtime: Any | None = None,
+    merge_existing: bool = True,
 ) -> Path:
     path = _target_path(target)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,7 +73,7 @@ def save_target_state(
     existing = load_target_state(target)
     raw = session.model_dump(mode="json")
     raw["schema_version"] = TARGET_STATE_SCHEMA_VERSION
-    if existing:
+    if existing and merge_existing:
         raw = _merge_target_state(existing, raw)
         raw["schema_version"] = max(
             int(existing.get("schema_version", TARGET_STATE_SCHEMA_VERSION)),
@@ -314,6 +315,8 @@ def build_task_session_summary(
         "executed_steps": len(session.executed_steps),
         "resume_strategy": resume_meta.get("resume_strategy", ""),
         "resume_reason": resume_meta.get("resume_strategy_reason", ""),
+        "coverage": session.get_coverage_summary() if hasattr(session, "get_coverage_summary") else {},
+        "token_usage": dict(getattr(session, "token_usage", {}) or {}),
         "constraints": session.task_constraints.model_dump(mode="json")
         if hasattr(session, "task_constraints")
         else {},
@@ -449,6 +452,12 @@ def _merge_target_state(existing: dict[str, Any], current: dict[str, Any]) -> di
     merged["recon_data"] = _merge_recon_data(
         existing.get("recon_data", {}), current.get("recon_data", {})
     )
+    merged["coverage"] = _merge_coverage(
+        existing.get("coverage", {}), current.get("coverage", {})
+    )
+    merged["token_usage"] = _merge_token_usage(
+        existing.get("token_usage", {}), current.get("token_usage", {})
+    )
     merged["findings"] = _merge_findings(existing.get("findings", []), current.get("findings", []))
 
     existing_steps = existing.get("executed_steps", [])
@@ -529,11 +538,178 @@ def _merge_recon_data(existing: dict[str, Any], current: dict[str, Any]) -> dict
     for key, value in current.items():
         if isinstance(value, list) and isinstance(merged.get(key), list):
             merged[key] = merged[key] + [item for item in value if item not in merged[key]]
+        elif key == "hosts" and isinstance(value, dict) and isinstance(merged.get(key), dict):
+            hosts_merged = dict(merged[key])
+            for hkey, hval in value.items():
+                if not isinstance(hval, dict) or hkey not in hosts_merged or not isinstance(hosts_merged[hkey], dict):
+                    hosts_merged[hkey] = hval
+                else:
+                    prev_h = dict(hosts_merged[hkey])
+                    prev_ports = list(prev_h.get("ports") or [])
+                    seen_p = {(p.get("port"), p.get("protocol", "tcp")) for p in prev_ports if isinstance(p, dict)}
+                    for p in hval.get("ports") or []:
+                        if isinstance(p, dict) and (p.get("port"), p.get("protocol", "tcp")) not in seen_p:
+                            prev_ports.append(p)
+                            seen_p.add((p.get("port"), p.get("protocol", "tcp")))
+                    prev_h["ports"] = prev_ports
+                    prev_h["ip"] = prev_h.get("ip") or hval.get("ip", "")
+                    prev_tech = list(prev_h.get("tech") or [])
+                    for t in hval.get("tech") or []:
+                        if t not in prev_tech:
+                            prev_tech.append(t)
+                    prev_h["tech"] = prev_tech
+                    hosts_merged[hkey] = prev_h
+            merged[key] = hosts_merged
         elif key not in merged or not merged[key]:
             merged[key] = value
         else:
             merged[key] = value
     return merged
+
+
+def _merge_coverage(existing: Any, current: Any) -> dict[str, Any]:
+    if not isinstance(existing, dict):
+        existing = {}
+    if not isinstance(current, dict):
+        current = {}
+    merged = {k: dict(v) if isinstance(v, dict) else v for k, v in existing.items()}
+    for host, cdata in current.items():
+        if not isinstance(cdata, dict):
+            continue
+        if host not in merged or not isinstance(merged[host], dict):
+            merged[host] = dict(cdata)
+            continue
+        prev = dict(merged[host])
+        prev_tools = dict(prev.get("tools") or {})
+        for tool, count in (cdata.get("tools") or {}).items():
+            prev_tools[tool] = max(int(prev_tools.get(tool, 0) or 0), int(count or 0))
+        prev["tools"] = prev_tools
+        prev["hits"] = sum(int(v or 0) for v in prev_tools.values())
+        prev["ip"] = prev.get("ip") or cdata.get("ip", "")
+        prev["last_tested"] = cdata.get("last_tested") or prev.get("last_tested")
+        merged[host] = prev
+    return merged
+
+
+def _merge_token_usage(existing: Any, current: Any) -> dict[str, Any]:
+    if not isinstance(existing, dict):
+        existing = {}
+    if not isinstance(current, dict):
+        current = {}
+    return {
+        "prompt_tokens": max(int(existing.get("prompt_tokens", 0) or 0), int(current.get("prompt_tokens", 0) or 0)),
+        "completion_tokens": max(int(existing.get("completion_tokens", 0) or 0), int(current.get("completion_tokens", 0) or 0)),
+        "total_tokens": max(int(existing.get("total_tokens", 0) or 0), int(current.get("total_tokens", 0) or 0)),
+        "estimated_cost_usd": round(
+            max(
+                float(existing.get("estimated_cost_usd", 0.0) or 0.0),
+                float(current.get("estimated_cost_usd", 0.0) or 0.0),
+            ),
+            6,
+        ),
+    }
+
+
+def triage_target_finding(
+    target: str,
+    finding_id: str,
+    status: str,
+    *,
+    note: str = "",
+) -> Optional[dict[str, Any]]:
+    """Update verification/lifecycle status of a persisted finding for a target."""
+    raw = load_target_state(target)
+    if not raw or not isinstance(raw.get("findings"), list):
+        return None
+
+    normalized = (status or "").strip().lower()
+    if normalized not in {"verified", "rejected", "dismissed", "pending", "manual_review", "needs_manual_review"}:
+        raise ValueError(f"Invalid triage status: {status}")
+
+    updated: dict[str, Any] | None = None
+    now = datetime.now().isoformat()
+    for item in raw["findings"]:
+        if not isinstance(item, dict):
+            continue
+        if _finding_key(item) == finding_id or item.get("finding_id") == finding_id or item.get("title") == finding_id:
+            if normalized == "verified":
+                item["verified"] = True
+                item["verification_status"] = "verified"
+                item["lifecycle_status"] = "verified"
+                item["evidence_level"] = "L4"
+                item["verified_at"] = now
+            elif normalized in {"rejected", "dismissed"}:
+                item["verified"] = False
+                item["verification_status"] = "rejected"
+                item["lifecycle_status"] = "rejected"
+                item["verified_at"] = now
+            elif normalized in {"manual_review", "needs_manual_review"}:
+                item["verified"] = False
+                item["verification_status"] = "pending"
+                item["lifecycle_status"] = "needs_manual_review"
+            else:
+                item["verified"] = False
+                item["verification_status"] = "pending"
+                item["lifecycle_status"] = "pending_verification"
+            if note:
+                item["verification_note"] = note
+            updated = item
+            break
+
+    if updated is None:
+        return None
+
+    session = SessionState(**{k: v for k, v in raw.items() if k not in {"resume_meta", "resume_summary", "recon_meta", "runtime_meta", "finding_meta"} and v is not None})
+    save_target_state(target, session, command="triage", merge_existing=False)
+    return updated
+
+
+def merge_target_findings(
+    target: str,
+    primary_id: str,
+    duplicate_ids: list[str],
+) -> Optional[dict[str, Any]]:
+    """Fold duplicate findings into a canonical primary finding and mark duplicates rejected."""
+    raw = load_target_state(target)
+    if not raw or not isinstance(raw.get("findings"), list):
+        return None
+
+    findings = raw["findings"]
+    primary = None
+    for item in findings:
+        if isinstance(item, dict) and (_finding_key(item) == primary_id or item.get("finding_id") == primary_id):
+            primary = item
+            break
+    if primary is None:
+        return None
+
+    dup_set = {d for d in duplicate_ids if d and d != primary_id}
+    merged_count = 0
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        key = _finding_key(item)
+        if key in dup_set or item.get("finding_id") in dup_set:
+            if item.get("evidence") and item["evidence"] not in str(primary.get("evidence") or ""):
+                primary["evidence"] = (
+                    f"{primary.get('evidence', '')}\n[Merged] {item['evidence']}".strip()
+                )
+            if item.get("cvss") and float(item.get("cvss") or 0) > float(primary.get("cvss") or 0):
+                primary["cvss"] = item["cvss"]
+            if not primary.get("cwe") and item.get("cwe"):
+                primary["cwe"] = item["cwe"]
+            item["verified"] = False
+            item["verification_status"] = "rejected"
+            item["lifecycle_status"] = "rejected"
+            item["verification_note"] = f"Merged duplicate into {primary_id}"
+            merged_count += 1
+
+    if merged_count == 0:
+        return primary
+
+    session = SessionState(**{k: v for k, v in raw.items() if k not in {"resume_meta", "resume_summary", "recon_meta", "runtime_meta", "finding_meta"} and v is not None})
+    save_target_state(target, session, command="merge_findings", merge_existing=False)
+    return primary
 
 
 def _merge_recon_meta(existing_meta: dict[str, Any], recon_data: dict[str, Any]) -> dict[str, Any]:

@@ -181,6 +181,18 @@ class TestSubAgent:
 
         assert parent_config.llm.model == "test-primary-model"
 
+    def test_subagent_inherits_fallback_pool_and_blocks_nested_spawn(self):
+        parent_config = _make_config(model_pool=_make_pool_entries())
+        sub_cfg = _make_sub_config()
+
+        sa = SubAgent(sub_cfg, parent_config)
+        agent = sa._get_agent()
+        assert agent._is_subagent is True
+        assert agent.sub_agent_manager is None
+        assert len(agent._parent_fallback_pool) == len(parent_config.llm.model_pool)
+        tool_names = [t["function"]["name"] for t in agent._build_openai_tools()]
+        assert "spawn_subagents" not in tool_names
+
 
 # ── SubAgentManager Tests ───────────────────────────────────────────
 
@@ -257,6 +269,34 @@ class TestSubAgentManager:
         result = mgr._resolve_model("qwen", pool, 0)
         assert result is not None
         assert result.name == "Qwen"
+
+    def test_resolve_model_prefers_role_and_task_tier(self):
+        pool = [
+            ModelPoolEntry(
+                name="DeepPrimary",
+                provider="nvidia",
+                model="deepseek-ai/deepseek-r1",
+                role="deep",
+                tier=1,
+                task_tier="deep",
+                enabled=True,
+                base_url="https://integrate.api.nvidia.com/v1",
+            ),
+            ModelPoolEntry(
+                name="FastWorker",
+                provider="nvidia",
+                model="google/gemma-4-31b-it:free",
+                role="fast",
+                tier=2,
+                task_tier="fast",
+                enabled=True,
+                base_url="https://integrate.api.nvidia.com/v1",
+            ),
+        ]
+        mgr = SubAgentManager(_make_config())
+        result = mgr._resolve_model("fast", pool, 0)
+        assert result is not None
+        assert result.name == "FastWorker"
 
     def test_resolve_model_round_robin(self):
         pool = _make_pool_entries()[:2]

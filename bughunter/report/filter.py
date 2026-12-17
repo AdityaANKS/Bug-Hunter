@@ -51,14 +51,18 @@ class ReportContentFilter:
     # think Label(LLM thought process)
     THINK_PATTERNS = [
         re.compile(
-            r"</?(?:think|thinking|result_info)>?[\s\S]*?</?(?:think|thinking|result_info)>?",
+            r"<(think|thinking|result_info|reasoning)>[\s\S]*?</\1>",
             re.IGNORECASE,
         ),
-        re.compile(r"</?(?:think|thinking|result_info)>?[\s\S]*", re.IGNORECASE),
-        re.compile(r"<thinking>[\s\S]*?</thinking>?", re.IGNORECASE),
-        re.compile(r"<thinking>[\s\S]*", re.IGNORECASE),
-        re.compile(r"<reasoning>[\s\S]*?</reasoning>?", re.IGNORECASE),
-        re.compile(r"<reasoning>?[\s\S]*", re.IGNORECASE),
+        re.compile(
+            r"<(?:think|thinking|result_info|reasoning)>[\s\S]*",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"</(?:think|thinking|result_info|reasoning)>",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\[think\][\s\S]*?\[/think\]", re.IGNORECASE),
         re.compile(r"\[think\]", re.IGNORECASE),
         re.compile(r"##\s*think\s*", re.IGNORECASE),
         re.compile(r"###\s*Reasoning\s*", re.IGNORECASE),
@@ -264,10 +268,7 @@ class ReportContentFilter:
 
     @classmethod
     def is_pure_markdown(cls, content: str) -> bool:
-        """Check if the content is pure Markdown(no interference marks).
-
-        for verificationFilterResultError 500 (Server Error)!!1500.That’s an error.There was an error. Please try again later.That’s all we know.
-        """
+        """Check if the content is pure Markdown (no interference marks)."""
         # Check if noise markers are included
         interference_patterns = [
             r"\[TOOL_CALL\]",
@@ -333,6 +334,33 @@ def extract_findings_section(content: str) -> Optional[str]:
             return match.group(1)
 
     return None
+
+
+_HUMANIZE_CHARS = {
+    "—": ", ",
+    "–": "-",
+    "‘": "'",
+    "’": "'",
+    "“": '"',
+    "”": '"',
+    "…": "...",
+    "\u00a0": " ",
+    "\u2011": "-",
+    "\u200b": "",
+}
+
+
+def humanize_prose(text: Optional[str]) -> str:
+    """Normalize typographic AI tells (em-dashes, smart quotes, zero-width spaces)."""
+    if not text:
+        return ""
+    out = str(text)
+    for src, dst in _HUMANIZE_CHARS.items():
+        out = out.replace(src, dst)
+    out = re.sub(r"\s+,", ",", out)
+    out = re.sub(r",\s*,+", ", ", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
 
 
 def remove_unverified_findings(content: str) -> str:

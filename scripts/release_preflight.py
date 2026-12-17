@@ -27,6 +27,7 @@ def main() -> int:
         raise FileNotFoundError("npm was not found in PATH")
     run_step("frontend-types", [npm_cmd, "exec", "--", "tsc", "-b"], cwd=FRONTEND)
     if args.build:
+        run_step("frontend-build", [npm_cmd, "run", "build"], cwd=FRONTEND)
         run_step("build-package", [sys.executable, "-m", "build"])
         run_step("verify-dist", [sys.executable, "scripts/verify_dist_artifacts.py"])
     return 0

@@ -104,6 +104,25 @@ def build_round_context(agent: Any, round_num: int, max_rounds: int) -> str:
     if state.recon_data:
         recon_summary = f"\nreconnaissance data: {list(state.recon_data.keys())}"
 
+    coverage_summary = ""
+    if hasattr(state, "get_coverage_summary"):
+        cov = state.get_coverage_summary()
+        if cov.get("total_hosts", 0) > 0:
+            untested = [h["host"] for h in cov.get("by_host", []) if not h.get("tested")]
+            coverage_summary = (
+                f"\nAttack surface coverage: {cov['tested_hosts']}/{cov['total_hosts']} hosts tested "
+                f"({cov['coverage_pct']}%), {cov['total_hits']} tool runs."
+            )
+            if untested:
+                coverage_summary += f" Untested hosts: {', '.join(untested[:6])}"
+
+    steer_summary = ""
+    runtime_obj = getattr(agent, "runtime", None)
+    if runtime_obj is not None and hasattr(runtime_obj, "drain_steer"):
+        steers = runtime_obj.drain_steer()
+        if steers:
+            steer_summary = "\n\n" + "\n".join(f"[Operator steer] {s}" for s in steers)
+
     resume_summary = ""
     if getattr(state, "resume_summary", ""):
         resume_summary = f"\n\n{state.resume_summary}"
@@ -302,8 +321,10 @@ def build_round_context(agent: Any, round_num: int, max_rounds: int) -> str:
         f"{steps_summary}"
         f"{failed_summary}"
         f"{recon_summary}"
+        f"{coverage_summary}"
         f"{resume_summary}"
         f"{notes_summary}"
+        f"{steer_summary}"
         f"{path_warning}"
         f"{path_switch_warning}"
         f"{assumption_reminder}"
@@ -350,7 +371,7 @@ async def generate_attack_summary(agent: Any) -> str:
         f"1. specifically tested URL/Path(like https://target.com/admin/login)\n"
         f"2. Specific techniques used at each step/Tool(like SQLMap blind note、Directory Enumeration、nmap Port Scan)\n"
         f"3. Key response characteristics (such as difference length155byte、HTTP 500Error(Return)\n"
-        f"4. VulnerabilityError 500 (Server Error)!!1500.That’s an error.There was an error. Please try again later.That’s all we know.Directory EnumerationFinding /manager/html,command CVE-2023-44487)\n"
+        f"4. Verified vulnerabilities and key discoveries (e.g. directory enumeration found /manager/html, CVE-2023-44487)\n"
         f"5. subdomainFindingsituation (such asFinding api.target.com、cms.target.com wait)\n"
         f"Format requirements: Use natural paragraphs to narrate, no lists, length 200-400 word, pureMediumText, excluding <thinking> Label."
     )

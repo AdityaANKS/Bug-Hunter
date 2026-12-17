@@ -112,19 +112,22 @@ def extract_task_constraints(user_input: str) -> TaskConstraints:
     if any(token in lowered for token in ["Do notuse", "Blockuse", "do not exploit", "no exploit"]):
         constraints.blocked_actions.append("exploit")
 
-    allow_match = re.search(r"only allowed actions:\s*([a-z_,\s-]+)", lowered)
+    allow_match = re.search(r"only allowed actions:\s*([^.\n;]+)", lowered)
     if allow_match:
         constraints.allowed_actions = [
-            item.strip() for item in allow_match.group(1).split(",") if item.strip()
+            item.strip(" .,\t\r\n")
+            for item in allow_match.group(1).split(",")
+            if item.strip(" .,\t\r\n")
         ]
 
-    block_match = re.search(r"blocked actions:\s*([a-z_,\s-]+)", lowered)
+    block_match = re.search(r"blocked actions:\s*([^.\n;]+)", lowered)
     if block_match:
         constraints.blocked_actions.extend(
             [
-                item.strip()
+                item.strip(" .,\t\r\n")
                 for item in block_match.group(1).split(",")
-                if item.strip() and item.strip() not in constraints.blocked_actions
+                if item.strip(" .,\t\r\n")
+                and item.strip(" .,\t\r\n") not in constraints.blocked_actions
             ]
         )
 
@@ -132,32 +135,38 @@ def extract_task_constraints(user_input: str) -> TaskConstraints:
         token in lowered
         for token in ["only test this path", "test this path only", "only test path", "path only", "only test thispath", "just test thispath"]
     ):
-        path_match = re.search(r"https?://[^\s]+(/[^\s?#]*)", text)
+        path_match = re.search(r"https?://[^/\s?#\n;,]+(/[^\s?#\n;,]*)", text)
         if not path_match:
             path_match = re.search(r"(/[A-Za-z0-9._/\-]+)", text)
         if path_match:
-            path = path_match.group(1).rstrip("/")
+            path = path_match.group(1).rstrip(".,;/")
             if path and path not in constraints.allowed_paths:
                 constraints.allowed_paths.append(path)
 
+    only_host_match = re.search(r"\bonly\s+(?:test\s+)?host\s+([a-z0-9.-]+)", lowered)
+    if only_host_match:
+        host = only_host_match.group(1).strip(".,;/")
+        if host and host not in constraints.allowed_hosts:
+            constraints.allowed_hosts.append(host)
+
     blocked_host_match = re.search(r"blocked host\s+([a-z0-9.-]+)", lowered)
     if blocked_host_match:
-        host = blocked_host_match.group(1).strip()
+        host = blocked_host_match.group(1).strip(".,;/")
         if host and host not in constraints.blocked_hosts:
             constraints.blocked_hosts.append(host)
 
-    blocked_path_match = re.search(r"blocked path\s+(/[^\s]+)", lowered)
+    blocked_path_match = re.search(r"blocked path\s+(/[^\s.;,\n]+)", lowered)
     if blocked_path_match:
-        path = blocked_path_match.group(1).rstrip("/")
+        path = blocked_path_match.group(1).rstrip(".,;/")
         if path and path not in constraints.blocked_paths:
             constraints.blocked_paths.append(path)
 
     if detected_target:
-        target_lower = detected_target.lower()
+        target_lower = detected_target.lower().rstrip(".,;/")
         if target_lower.startswith("http://") or target_lower.startswith("https://"):
             host_match = re.search(r"^https?://([^/:?#]+)", target_lower)
             if host_match:
-                host = host_match.group(1)
+                host = host_match.group(1).strip(".,;/")
                 if host and host not in constraints.allowed_hosts:
                     constraints.allowed_hosts.append(host)
         elif "." in target_lower:

@@ -222,6 +222,23 @@ def seed_knowledge_base(store: KnowledgeStore) -> None:
                 "Use Repeater for manual verification",
             ],
         },
+        {
+            "id": "google-lighthouse",
+            "title": "Google Lighthouse Web Quality & Security Audit Guide",
+            "description": "Google Lighthouse automated tool for web performance, client-side security audits, vulnerable JS libraries, and CSP validation",
+            "tags": ["lighthouse", "google", "security", "csp", "cve", "performance", "web", "audit"],
+            "commands": [
+                "lighthouse_audit(url='https://target.com')  # Run comprehensive audit",
+                "lighthouse_audit(url='https://target.com', preset='desktop', categories=['best-practices', 'performance'])",
+                "bughunter lighthouse https://target.com --save reports/audit.html  # CLI audit",
+            ],
+            "audits": [
+                "no-vulnerable-libraries: Detects frontend dependencies with known CVEs",
+                "csp-xss: Validates Content Security Policy anti-XSS posture",
+                "is-on-https: Verifies HTTPS and mixed content enforcement",
+                "password-inputs-can-be-pasted: Checks authentication form security",
+            ],
+        },
     ]
 
     for tool in tools:

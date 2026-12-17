@@ -114,10 +114,40 @@ async def _execute_single(agent: Any, item: dict[str, Any]) -> dict[str, Any] | 
     func_name = item["func_name"]
     func_args = item["func_args"]
     try:
+        _start = __import__("time").monotonic()
         tool_result = await asyncio.wait_for(
             agent._execute_mcp_tool(func_name, func_args),
             timeout=_TOOL_TIMEOUT,
         )
+        _duration = __import__("time").monotonic() - _start
+
+        # Record tool execution in SessionState Coverage Matrix
+        try:
+            session = getattr(agent, "session_state", None)
+            if session is not None and hasattr(session, "record_coverage"):
+                target_arg = (
+                    func_args.get("target")
+                    or func_args.get("url")
+                    or (func_args.get("targets")[0] if isinstance(func_args.get("targets"), list) and func_args.get("targets") else "")
+                    or getattr(session, "target", "")
+                )
+                if target_arg and func_name not in {"load_skill_reference", "search_cybersecurity_skills", "crypto_decode"}:
+                    session.record_coverage(func_name, str(target_arg))
+        except Exception:
+            pass
+
+        # Auto-capture condensed evidence for proof documentation
+        try:
+            from bughunter.agent.proof_collector import capture_tool_evidence
+            capture_tool_evidence(
+                func_name, func_args,
+                str(tool_result)[:3_000],  # proof_collector condenses further via key-points extraction
+                duration_seconds=_duration,
+                success=True,
+            )
+        except Exception:
+            pass  # proof capture should never break tool execution
+
         structured = None
         if isinstance(tool_result, str) and "[structured]" in tool_result:
             try:

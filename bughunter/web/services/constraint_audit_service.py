@@ -21,12 +21,17 @@ def get_constraint_audit(limit: int = 30) -> ConstraintAuditView:
             raw = json.loads(state_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
+        if not isinstance(raw, dict):
+            continue
 
         target = str(raw.get("target") or "unknown")
-        for item in raw.get("constraint_violation_events", []):
+        for item in raw.get("constraint_violation_events") or []:
             if not isinstance(item, dict):
                 continue
-            event = ConstraintAuditEventView(target=target, **item)
+            try:
+                event = ConstraintAuditEventView(target=target, **item)
+            except (TypeError, ValueError):
+                continue
             events.append(event)
             by_source[event.source or "unknown"] = by_source.get(event.source or "unknown", 0) + 1
             by_code[event.code or "unknown"] = by_code.get(event.code or "unknown", 0) + 1

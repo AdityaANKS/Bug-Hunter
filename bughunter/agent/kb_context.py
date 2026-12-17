@@ -34,6 +34,26 @@ def build_kb_context(agent, user_input: Optional[str] = None) -> str:
     same lookup is not repeated. Any retrieval failure degrades silently to an
     empty context (logged, not raised).
     """
+    services = []
+    recon = getattr(agent.context.state, "recon_data", {})
+    if isinstance(recon, dict):
+        services = recon.get("services", [])
+    finding_types = [
+        (f.vuln_type or "").lower() for f in agent.context.state.findings if (f.vuln_type or "")
+    ]
+
+    # Skip heavy Chroma/KB retrieval for trivial non-security chat turns
+    has_target = bool(getattr(agent.context.state, "target", ""))
+    text_lower = (user_input or "").strip().lower()
+    sec_markers = (
+        "cve", "vuln", "sqli", "sql", "xss", "rce", "lfi", "ssrf", "csrf", "waf",
+        "bypass", "scan", "pentest", "recon", "exploit", "nmap", "nuclei", "jwt",
+        "api", "auth", "http", "port", "subdomain", "flag", "ctf", "shell", "php",
+    )
+    if not has_target and not services and not finding_types:
+        if not text_lower or (len(text_lower) < 12 and not any(m in text_lower for m in sec_markers)):
+            return ""
+
     retriever = _retriever_for(agent)
     if retriever is None or retriever.get_status() is RetrieverStatus.DISABLED:
         return ""
@@ -44,15 +64,8 @@ def build_kb_context(agent, user_input: Optional[str] = None) -> str:
         cache = {}
         agent._kb_context_cache = cache
 
-    services = []
-    recon = getattr(agent.context.state, "recon_data", {})
-    if isinstance(recon, dict):
-        services = recon.get("services", [])
-    finding_types = [
-        (f.vuln_type or "").lower() for f in agent.context.state.findings if (f.vuln_type or "")
-    ]
     cache_key = (
-        (user_input or "").lower(),
+        text_lower,
         tuple(str(s).lower() for s in services[:3]),
         tuple(finding_types[:3]),
     )

@@ -995,11 +995,23 @@ def _apply_language_pt(session: dict[str, Any], lang: str) -> None:
     session["_message"] = _("tui.language_switched", lang=lang_labels.get(lang, lang))
 
 
+def _run_coro_sync(coro: Any) -> Any:
+    """Run an async coroutine synchronously, even if an event loop is already running."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 @_register_handler("sandbox")
 def _cmd_sandbox(session: dict[str, Any], args: str) -> None:
     """Handle /sandbox slash command."""
-    import asyncio
-
     from bughunter.agent.builtin_tools import _SANDBOX_SESSION_ID, _get_sandbox_manager
 
     manager = _get_sandbox_manager()
@@ -1015,7 +1027,7 @@ def _cmd_sandbox(session: dict[str, Any], args: str) -> None:
             _set_prompt_message(session, "\n".join(lines))
     elif args.lower() == "start":
         try:
-            sess = asyncio.run(manager.start_sandbox(_SANDBOX_SESSION_ID))
+            sess = _run_coro_sync(manager.start_sandbox(_SANDBOX_SESSION_ID))
             if sess.status == "running":
                 _set_prompt_message(session, f"Sandbox started: {sess.container_name} (SSH port {sess.ssh_port})")
             else:
@@ -1031,8 +1043,8 @@ def _cmd_sandbox(session: dict[str, Any], args: str) -> None:
     else:
         # Execute command in sandbox
         try:
-            asyncio.run(manager.start_sandbox(_SANDBOX_SESSION_ID))
-            result = asyncio.run(manager.execute_command(_SANDBOX_SESSION_ID, args, timeout=60))
+            _run_coro_sync(manager.start_sandbox(_SANDBOX_SESSION_ID))
+            result = _run_coro_sync(manager.execute_command(_SANDBOX_SESSION_ID, args, timeout=60))
             if result:
                 output = result.stdout or result.stderr or "(no output)"
                 _set_prompt_message(session, f"$ {args}\n[exit {result.exit_code}] {output}")
@@ -1595,6 +1607,7 @@ def _default_launcher(draft: TuiTaskDraft) -> None:
 
     common = {
         "target": draft.target,
+        "prompt": getattr(draft, "prompt", None),
         "only_port": draft.only_port,
         "only_host": draft.only_host,
         "only_path": draft.only_path,

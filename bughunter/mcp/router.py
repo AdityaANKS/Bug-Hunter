@@ -12,12 +12,15 @@ INTENT_TOOL_MAP: dict[str, list[dict[str, Any]]] = {
     "Open web page|accessurl|Visit page|navigate|open webpage|open the webpage": [
         {"tool": "new_page", "server": "chrome-devtools"},
         {"tool": "navigate", "server": "chrome-devtools"},
+        {"tool": "chrome_navigate", "server": "chrome-devtools"},
     ],
     "screenshot|screen shot|take a screenshot": [
         {"tool": "screenshot", "server": "chrome-devtools"},
+        {"tool": "chrome_screenshot", "server": "chrome-devtools"},
     ],
     "implementjs|eval js|runjavascript": [
         {"tool": "evaluate_js", "server": "chrome-devtools"},
+        {"tool": "chrome_javascript", "server": "chrome-devtools"},
     ],
     # HTTP requests
     "send request|httpask|fetch|Access interface|callapi|send a request|access this interface": [

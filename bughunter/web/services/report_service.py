@@ -25,18 +25,33 @@ def _report_item(path: Path, kind: str) -> dict[str, str | int]:
 def _default_report_path(target: str, report_format: str) -> Path:
     safe_target = (target or "unknown").replace("/", "_").replace(":", "_")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    suffix = ".html" if report_format == "html" else ".md"
+    fmt = (report_format or "markdown").lower()
+    suffix = {
+        "html": ".html",
+        "json": ".json",
+        "sarif": ".sarif.json",
+    }.get(fmt, ".md")
     return SESSIONS_DIR / f"report_{timestamp}_{safe_target}{suffix}"
+
+
+def _kind_for_path(path: Path) -> str:
+    name_lower = path.name.lower()
+    if name_lower.endswith(".sarif.json") or name_lower.endswith(".sarif"):
+        return "sarif"
+    if name_lower.endswith(".json"):
+        return "json"
+    if name_lower.endswith(".html"):
+        return "html"
+    return "markdown"
 
 
 def list_reports(limit: int = 50) -> list[dict[str, str | int]]:
     """List recent reports from the sessions directory."""
     ensure_dirs()
     items: list[dict[str, str | int]] = []
-    for path in SESSIONS_DIR.glob("*.md"):
-        items.append(_report_item(path, "markdown"))
-    for path in SESSIONS_DIR.glob("*.html"):
-        items.append(_report_item(path, "html"))
+    for pattern in ("*.md", "*.html", "*.json", "*.sarif"):
+        for path in SESSIONS_DIR.glob(pattern):
+            items.append(_report_item(path, _kind_for_path(path)))
     items.sort(key=lambda item: str(item["modified_at"]), reverse=True)
     return items[:limit]
 
@@ -50,7 +65,8 @@ def generate_target_report(
     raw = load_target_state(target)
     if not raw:
         raise FileNotFoundError(f"Target state not found: {target}")
-    normalized_format = "html" if report_format.lower() == "html" else "markdown"
+    fmt = (report_format or "markdown").lower()
+    normalized_format = fmt if fmt in {"markdown", "html", "json", "sarif"} else "markdown"
     path = generate_report_from_target_state(
         raw,
         report_format=normalized_format,
@@ -66,8 +82,7 @@ def generate_target_report(
 def read_report_content(path: str) -> ReportContentView:
     """Read a report file for preview, limited to the sessions directory."""
     candidate = resolve_report_path(path)
-    suffix = candidate.suffix.lower()
-    kind = "html" if suffix == ".html" else "markdown"
+    kind = _kind_for_path(candidate)
     return ReportContentView(
         path=str(candidate),
         kind=kind,

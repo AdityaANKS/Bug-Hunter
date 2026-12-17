@@ -26,7 +26,7 @@ if ($LASTEXITCODE -eq 0) {
     docker images bughunter-kali-sandbox:latest --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}"
     Write-Host ""
     Write-Host "── Quick Smoke Test ──" -ForegroundColor Cyan
-    docker run --rm bughunter-kali-sandbox:latest bash -c "echo 'Tools available:' && which nmap sqlmap nuclei ffuf hydra amass subfinder metasploit-framework 2>/dev/null | wc -l && echo 'tool binaries found on PATH'"
+    docker run --rm bughunter-kali-sandbox:latest bash -c "echo 'Tools available:' && which nmap sqlmap nuclei ffuf hydra amass subfinder msfconsole dirsearch http kxss airixss 2>/dev/null | wc -l && echo 'tool binaries found on PATH'"
 } else {
     Write-Host ""
     Write-Host "Build failed with exit code $LASTEXITCODE" -ForegroundColor Red

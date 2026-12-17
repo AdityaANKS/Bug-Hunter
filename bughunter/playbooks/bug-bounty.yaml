@@ -1,0 +1,27 @@
+name: bug-bounty
+version: '1.0.0'
+description: Autonomous bug bounty hunter workflow with wide subdomain recon, deep parameter fuzzing, and proof verification.
+target_type: domain
+variables:
+  exploration_bias: 1.2
+  safe_mode: true
+phases:
+  - name: attack_surface_recon
+    description: Enumerate subdomains, open ports, and discover HTTP endpoints.
+    agents: [recon]
+    tools: [subfinder, naabu, httpx]
+    timeout_seconds: 600
+  - name: parameter_fuzz_and_classify
+    description: Discover query parameters, hidden paths, and map vulnerability classes.
+    agents: [recon, classifier]
+    tools: [arjun, ffuf, dalfox]
+    timeout_seconds: 900
+  - name: exploit_verification
+    description: Safely verify high-signal injection vectors and generate PoCs.
+    agents: [exploit, nuclei_author]
+    tools: [sqlmap, dalfox, crlfuzz, interactsh]
+    timeout_seconds: 1200
+  - name: final_reporting
+    description: Compile verified findings with reproduction steps and remediation.
+    agents: [report]
+    timeout_seconds: 300

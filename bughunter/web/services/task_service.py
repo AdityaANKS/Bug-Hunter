@@ -40,6 +40,7 @@ async def _run_task(manager: WebTaskManager, task_id: str, request: TaskCreateRe
     mcp_manager = MCPLifecycleManager(config)
     mcp_manager.start_enabled_servers()
     agent = AgentCore(config, mcp_manager)
+    manager.bind_agent(task_id, agent)
 
     try:
 
@@ -79,11 +80,25 @@ async def _run_task(manager: WebTaskManager, task_id: str, request: TaskCreateRe
         )
         manager.set_completed(task_id, latest_message="Task finished", summary=run_result.summary)
     except asyncio.CancelledError:
+        session_state = getattr(agent, "session_state", None)
+        if session_state is not None and getattr(session_state, "target", None):
+            try:
+                from bughunter.target_state.store import save_target_state
+
+                save_target_state(
+                    session_state.target,
+                    session_state,
+                    command=request.command,
+                    runtime=getattr(agent, "runtime", None),
+                )
+            except Exception:
+                pass
         manager.set_stopped(task_id)
         raise
     except Exception as exc:
         manager.set_failed(task_id, str(exc))
     finally:
+        manager.unbind_agent(task_id)
         mcp_manager.stop_all()
 
 
@@ -229,7 +244,7 @@ def _build_prompt_v2(request: TaskCreateRequest) -> str:
         constraints.append(f"Only allowed actions: {', '.join(request.options.allow_actions)}")
     if request.options.block_actions:
         constraints.append(f"Blocked actions: {', '.join(request.options.block_actions)}")
-    constraint_suffix = f" {' '.join(constraints)}." if constraints else ""
+    constraint_suffix = f" {'. '.join(c.rstrip('.') for c in constraints)}." if constraints else ""
 
     # If user provided a custom prompt, use it as the primary instruction
     if request.options.prompt and request.options.prompt.strip():
